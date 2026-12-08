@@ -384,6 +384,10 @@ class EchoMuseSatellite(SatelliteServerProtocol):
         # after run_esphome_voice_turn returns to decide whether to re-trigger
         # immediately rather than returning to OWW idle.
         self._continue_conversation = False
+        # Preserved across `trigger_label == "continuation"` turns so HA keeps
+        # routing follow-up turns to the originating pipeline (e.g. Slot 2
+        # GLaDOS TTS instead of resetting to Slot 1 Kokoro).
+        self._continuation_wake_phrase = ""
         # Set by _stream_mic_audio when the device's local no-speech timeout
         # fired (VAD_NO_SPEECH_TIMEOUT_TYPE) rather than a normal VAD end.
         # Checked by run_esphome_voice_turn to skip the HA round-trip and
@@ -2697,6 +2701,12 @@ async def trigger_voice_turn(
         server.oww_secondary_model_id, server.oww_secondary_model_info)
     wake_word_phrase = em_multiwake.resolve_wake_word_phrase(
         trigger_label, wake_info, satellite.oww_model_info.name, names)
+    if trigger_label == "continuation" and not wake_word_phrase:
+        wake_word_phrase = getattr(satellite, "_continuation_wake_phrase", "")
+    elif wake_word_phrase:
+        satellite._continuation_wake_phrase = wake_word_phrase
+    else:
+        satellite._continuation_wake_phrase = ""
 
     await satellite.run_esphome_voice_turn(
         device=device,
@@ -2706,6 +2716,9 @@ async def trigger_voice_turn(
         trace=trace,
         wake_word_phrase=wake_word_phrase,
     )
+
+    if not satellite._continue_conversation:
+        satellite._continuation_wake_phrase = ""
 
     return satellite._continue_conversation
 
