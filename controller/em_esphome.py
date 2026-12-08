@@ -88,6 +88,8 @@ import em_announce
 import em_recordings
 import em_runbarrier
 import em_earlytts
+import em_multiwake
+import em_oww_assets
 import em_speechgate
 import em_wav
 import em_oww_models
@@ -649,43 +651,16 @@ class EchoMuseSatellite(SatelliteServerProtocol):
 
         if isinstance(msg, api_pb2.VoiceAssistantConfigurationRequest):
             log.debug(f"[{self._log_name}] VoiceAssistantConfigurationRequest")
-            # HA's picker shows whatever we report here, so an empty list is
-            # how "No wake word" survives a reconnect.
             srv = self._owning_server
             enabled = srv is None or srv.wake_word_enabled
             if srv is not None:
                 srv.wake_word_told = enabled
-            yield api_pb2.VoiceAssistantConfigurationResponse(
-                available_wake_words=[
-                    api_pb2.VoiceAssistantWakeWord(
-                        id=self.oww_model_id,
-                        wake_word=self.oww_model_info.name,
-                        trained_languages=list(self.oww_model_info.languages),
-                    )
-                ],
-                active_wake_words=[self.oww_model_id] if enabled else [],
-                max_active_wake_words=1,
-            )
+            yield self._wake_word_config_response(srv, enabled)
             em_wakeword.reread_stale_select(srv, self.disconnect)
             return
 
         if isinstance(msg, api_pb2.VoiceAssistantSetConfiguration):
-            # HA's wake word picker (#286): "No wake word" turns detection
-            # off, our model turns it back on. Applied synchronously because
-            # HA reads the configuration back straight after writing it.
-            requested = list(msg.active_wake_words)
-            want = em_wakeword.requested_on(requested, self.oww_model_id)
-            if want is None:
-                log.warning(
-                    f"[{self._log_name}] VoiceAssistantSetConfiguration asked "
-                    f"for active_wake_words={requested} — not applied. This "
-                    f"device's wake word is {self.oww_model_id}, set in the "
-                    f"EchoMuse dashboard; choose it to listen, or \"No wake "
-                    f"word\" to stop."
-                )
-            else:
-                log.info(f"[{self._log_name}] wake word {'on' if want else 'off'} from HA")
-                self._apply_wake_word(want)
+            self._handle_set_wake_config(list(msg.active_wake_words))
             yield _HANDLED
             return
 
@@ -1146,6 +1121,23 @@ class EchoMuseSatellite(SatelliteServerProtocol):
             key=MIC_MUTED_KEY,
             state=bool(srv is not None and srv.mic_muted),
         )
+
+    def _wake_word_config_response(self, srv, enabled: bool):
+        entries, active = em_multiwake.wake_config_payload(srv, self.oww_model_id, self.oww_model_info, enabled)
+        return api_pb2.VoiceAssistantConfigurationResponse(
+            available_wake_words=[api_pb2.VoiceAssistantWakeWord(
+                id=w, wake_word=i.name, trained_languages=list(i.languages)) for _, w, i in entries],
+            active_wake_words=active, max_active_wake_words=em_multiwake.MAX_ACTIVE_WAKE_WORDS)
+
+    def _handle_set_wake_config(self, requested: list[str]) -> None:
+        action, value = em_multiwake.apply_ha_wake_selection(
+            self._owning_server, self.oww_model_id, requested, em_wakeword.requested_on)
+        if action == "set":
+            self._owning_server._set_wake_words(value); self._apply_wake_word(True)
+        elif action == "toggle":
+            self._apply_wake_word(value)
+        else:
+            log.warning(f"[{self._log_name}] VoiceAssistantSetConfiguration asked for {requested} — not applied.")
 
     def _apply_wake_word(self, on: bool) -> None:
         """Hand HA's wake word choice to the controller, synchronously."""
@@ -2196,6 +2188,9 @@ class DeviceESPhomeServer:
         self.mac_address  = mac_address
         self.oww_model_id = oww_model_id
         self.oww_model_info = oww_model_info
+        self.oww_secondary_model_id: str = ""
+        self.oww_secondary_model_info = None
+        self.oww_catalogue: list = []
         self.port         = port
         self._server: Optional[asyncio.AbstractServer] = None
         self._active_satellite: Optional[EchoMuseSatellite] = None
@@ -2219,6 +2214,7 @@ class DeviceESPhomeServer:
         # Injected by device_connected(); applies HA's wake word choice
         # synchronously. None when no device is connected.
         self._set_wake_word = None
+        self._set_wake_words = None
         # Injected by device_connected() — async callable(pcm_bytes) for
         # standalone announce playback (setup wizard, push TTS) when no
         # voice turn is active.
@@ -2696,15 +2692,11 @@ async def trigger_voice_turn(
         trigger=trigger_label, t0=time.monotonic(), wake_info=wake_info
     )
 
-    # Only a wake-word turn names a wake word. A button turn genuinely has
-    # none, and "" is how the protocol says so — aioesphomeapi turns it back
-    # into None. Keyed on the trigger label rather than on whether a model is
-    # configured, because a model is always configured; what varies is whether
-    # it fired. Covers "wakeword(0.522)" and the on-device "wakeword-dev(…)".
-    wake_word_phrase = (
-        satellite.oww_model_info.name
-        if trigger_label.startswith("wakeword") else ""
-    )
+    names = em_multiwake.catalogue_names(
+        server.oww_catalogue, server.oww_model_id, server.oww_model_info,
+        server.oww_secondary_model_id, server.oww_secondary_model_info)
+    wake_word_phrase = em_multiwake.resolve_wake_word_phrase(
+        trigger_label, wake_info, satellite.oww_model_info.name, names)
 
     await satellite.run_esphome_voice_turn(
         device=device,
@@ -2784,41 +2776,42 @@ async def push_media_state(device_id: str, state: str) -> None:
         log.debug(f"[{device_id}] media state push failed: {e}")
 
 
-async def update_oww_model(device_id: str, model_id: str) -> None:
-    """
-    Keep HA's wake-word dropdown honest.
-
-    The satellite advertises the device's OWW model in
-    VoiceAssistantConfigurationResponse, which HA requests only at connect
-    time — so a wake-word change in the dashboard left HA showing the old
-    model until a controller restart. On a change: store the new id (used
-    by the next satellite instance) and bounce the active HA connection so
-    HA redials (within seconds) and re-requests the configuration.
-    """
+async def update_oww_model(device_id: str, model_id: str, secondary_model: str = "") -> None:
+    """Keep HA's wake-word dropdowns and VPE catalogue honest."""
     server = get_server(device_id)
     if server is None:
         return
-    # Runtime initialization must not pause the audio event loop. A newer
-    # request wins if concurrent model reads complete out of order.
     revision = getattr(server, "_oww_metadata_revision", 0) + 1
     server._oww_metadata_revision = revision
     model_info = await asyncio.to_thread(em_oww_metadata.resolve, model_id)
+    sec_raw = (secondary_model or "").strip()
+    sec_info = await asyncio.to_thread(em_oww_metadata.resolve, sec_raw) if sec_raw else None
     if get_server(device_id) is not server or server._oww_metadata_revision != revision:
         return
-    model_id = em_oww_models.prediction_key(model_id)
-    if server.oww_model_id == model_id and server.oww_model_info == model_info:
+    primary_id, sec_id = em_oww_models.prediction_key(model_id), (em_oww_models.prediction_key(sec_raw) if sec_raw else "")
+    if sec_id == primary_id:
+        sec_id, sec_info = "", None
+    cat_changed = False
+    if hasattr(server, "oww_catalogue"):
+        pre = {primary_id: model_info, **({sec_id: sec_info} if sec_id and sec_info else {})}
+        new_cat = await asyncio.to_thread(em_multiwake.build_catalogue_entries,
+            em_multiwake.active_models(model_id, sec_raw), em_oww_assets.STOCK_MODELS,
+            em_oww_models.scan(), em_oww_metadata.resolve, pre)
+        if get_server(device_id) is not server or server._oww_metadata_revision != revision:
+            return
+        cat_changed, server.oww_catalogue = (new_cat != server.oww_catalogue), new_cat
+    if (server.oww_model_id == primary_id and server.oww_model_info == model_info
+            and getattr(server, "oww_secondary_model_id", "") == sec_id
+            and getattr(server, "oww_secondary_model_info", None) == sec_info and not cat_changed):
         return
-    server.oww_model_id = model_id
-    server.oww_model_info = model_info
-    satellite = server.get_satellite()
-    if satellite is not None:
-        server.ha_select_stale = server.wake_word_enabled  # #1151
-        log.info(f"[{device_id}] OWW model → {model_id} — bouncing HA "
-                 f"connection to refresh the wake word configuration")
+    server.oww_model_id, server.oww_model_info = primary_id, model_info
+    if hasattr(server, "oww_secondary_model_id") or sec_id:
+        server.oww_secondary_model_id, server.oww_secondary_model_info = sec_id, sec_info
+    if (satellite := server.get_satellite()) is not None:
+        satellite.oww_model_id, satellite.oww_model_info = primary_id, model_info
+        server.ha_select_stale = server.wake_word_enabled and not sec_id
+        log.info(f"[{device_id}] OWW model(s) → {[w for w in (primary_id, sec_id) if w]} — bouncing HA")
         satellite.disconnect()
-
-
-
 # ─── Device lifecycle hooks ───────────────────────────────────────────────────
 
 async def device_connected(
@@ -2830,6 +2823,7 @@ async def device_connected(
     stop_alarm=None,
     start_conversation=None,
     set_wake_word=None,
+    set_wake_words=None,
     wake_word_enabled: bool = True,
 ) -> None:
     """
@@ -2883,6 +2877,7 @@ async def device_connected(
     server._stop_alarm = stop_alarm
     server._start_conversation = start_conversation
     server._set_wake_word = set_wake_word
+    server._set_wake_words = set_wake_words
     server.wake_word_enabled = bool(wake_word_enabled)
     if server._server is not None:
         log.debug(f"[esphome.{device_id[-8:]}] device_connected: port {server.port} already listening")
@@ -2914,6 +2909,7 @@ async def device_disconnected(device_id: str) -> None:
     server._stop_alarm = None
     server._start_conversation = None
     server._set_wake_word = None
+    server._set_wake_words = None
     await server.stop()
     log.info(f"[esphome.{device_id[-8:]}] ESPHome port {server.port} down (device disconnected)")
 

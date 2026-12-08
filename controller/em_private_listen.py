@@ -19,6 +19,7 @@ import em_device
 import em_esphome as esphome
 import em_leds
 import em_listen
+import em_multiwake
 import em_oww_models
 import em_shadow
 import em_state
@@ -137,8 +138,11 @@ async def _private_wake_turn(device: em_device.Device, ev: dict) -> None:
         # After the clear: the hold sets this event to cut the burst short.
         await em_alarm.hold_alarms()
     device.last_wake_mono = em_shadow.now() - age_s
+    wake_model = em_multiwake.resolve_device_wake_model(
+        ev.get("model"), device.oww_model, device.oww_secondary_model
+    )
     device.last_wake = {
-        "model":       em_oww_models.prediction_key(device.oww_model),
+        "model":       wake_model,
         "score":       round(float(score), 4),
         "threshold":   round(float(threshold), 4),
         "noise_floor": round(device.noise_floor, 5),
@@ -243,8 +247,11 @@ async def _private_barge(device: em_device.Device, ev: dict) -> None:
             em_turn.put_voice_frame(device, chunk)
     if ev["floor"] is not None:
         device.noise_floor = float(ev["floor"])
+    barge_model = em_multiwake.resolve_device_wake_model(
+        ev.get("model"), device.oww_model, device.oww_secondary_model
+    )
     device.last_wake = {
-        "model":       em_oww_models.prediction_key(device.oww_model),
+        "model":       barge_model,
         "score":       round(float(score), 4),
         "threshold":   float(threshold),
         "noise_floor": round(device.noise_floor, 5),

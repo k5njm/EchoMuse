@@ -32,8 +32,10 @@ type Device struct {
 	VolumeButtonSound bool
 
 	// Wake word
-	OwwThreshold float64
-	OwwModel     string
+	OwwThreshold          float64
+	OwwModel              string
+	OwwSecondaryModel     string
+	OwwSecondaryThreshold float64
 	// OwwMinFrames is how many consecutive 80ms frames must clear the wake bar
 	// before on-device scoring reports a wake. 1 is the single-frame rule.
 	OwwMinFrames int
@@ -282,6 +284,12 @@ func (d *Device) Apply(msg ConfigMessage) {
 	if msg.OwwModel != "" {
 		d.OwwModel = msg.OwwModel
 	}
+	if msg.OwwSecondaryModel != nil {
+		d.OwwSecondaryModel = strings.TrimSpace(*msg.OwwSecondaryModel)
+	}
+	if msg.OwwSecondaryThreshold != nil && *msg.OwwSecondaryThreshold >= 0 {
+		d.OwwSecondaryThreshold = *msg.OwwSecondaryThreshold
+	}
 	if msg.OwwOnDevice != "" {
 		d.OwwOnDevice = normaliseOnDevice(msg.OwwOnDevice)
 	}
@@ -509,14 +517,18 @@ func (d *Device) Snapshot() ConfigMessage {
 	sendspinEnabled := d.SendspinEnabled != nil && *d.SendspinEnabled
 	sendspinUnpaired := d.SendspinUnpaired != nil && *d.SendspinUnpaired
 	remoteVolumeArc := d.RemoteVolumeArc
+	owwSecondaryModel := d.OwwSecondaryModel
+	owwSecondaryThreshold := d.OwwSecondaryThreshold
 	return ConfigMessage{
-		VadThreshold:        d.VadThreshold,
-		VadSpeechMs:         d.VadSpeechMs,
-		VadSilenceMs:        d.VadSilenceMs,
-		OwwThreshold:        d.OwwThreshold,
-		OwwMinFrames:        d.OwwMinFrames,
-		OwwModel:            d.OwwModel,
-		OwwOnDevice:         d.OwwOnDevice,
+		VadThreshold:          d.VadThreshold,
+		VadSpeechMs:           d.VadSpeechMs,
+		VadSilenceMs:          d.VadSilenceMs,
+		OwwThreshold:          d.OwwThreshold,
+		OwwMinFrames:          d.OwwMinFrames,
+		OwwModel:              d.OwwModel,
+		OwwSecondaryModel:     &owwSecondaryModel,
+		OwwSecondaryThreshold: &owwSecondaryThreshold,
+		OwwOnDevice:           d.OwwOnDevice,
 		BargeInEnabled:      &bargeInEnabled,
 		BargeInThreshold:    d.BargeInThreshold,
 		ResponseLevel:       d.ResponseLevel,
@@ -561,10 +573,12 @@ type ConfigMessage struct {
 	VadThreshold   float64 `json:"vadThreshold,omitempty"`
 	VadSpeechMs    int     `json:"vadSpeechMs,omitempty"`
 	VadSilenceMs   int     `json:"vadSilenceMs,omitempty"`
-	OwwThreshold   float64 `json:"owwThreshold,omitempty"`
-	OwwMinFrames   int     `json:"owwMinFrames,omitempty"`
-	OwwModel       string  `json:"owwModel,omitempty"`
-	OwwOnDevice    string  `json:"owwOnDevice,omitempty"`
+	OwwThreshold          float64  `json:"owwThreshold,omitempty"`
+	OwwMinFrames          int      `json:"owwMinFrames,omitempty"`
+	OwwModel              string   `json:"owwModel,omitempty"`
+	OwwSecondaryModel     *string  `json:"owwSecondaryModel,omitempty"`
+	OwwSecondaryThreshold *float64 `json:"owwSecondaryThreshold,omitempty"`
+	OwwOnDevice           string   `json:"owwOnDevice,omitempty"`
 	// ConsolePassword is the hashed record emOS's init checks before handing
 	// over a shell on the USB serial console. A POINTER, and it has to be: an
 	// EMPTY record is the legitimate "no password" setting, so with a plain

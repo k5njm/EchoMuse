@@ -101,6 +101,15 @@ type Inferer interface {
 	Classify(feats []float32) (float32, error)
 }
 
+// MultiClassifier is an optional extension to Inferer that evaluates multiple
+// wake-word classifier heads over the same [FeatWindow*FeatDim] feature window
+// so melspectrogram and speech embedding run once per chunk regardless of how
+// many wake words are active.
+type MultiClassifier interface {
+	ClassifyAll(feats []float32) ([]float32, error)
+	ModelNames() []string
+}
+
 // StreamEmbedder is an Inferer that can also produce the embedding from the
 // MelStep frames that are new, holding the rest between calls (#893). The
 // stock model recomputes 68 of its 76 frames on every chunk; this one does
@@ -337,6 +346,37 @@ func (d *Detector) Score() (float32, error) {
 		return 0, fmt.Errorf("wakeword: classify: %w", err)
 	}
 	return s, nil
+}
+
+// ScoreAll runs every loaded classifier head over the most recent FeatWindow
+// embeddings, sharing the melspectrogram and embedding computation. When the
+// Inferer does not implement MultiClassifier, it falls back to a 1-element
+// slice from Score().
+func (d *Detector) ScoreAll() ([]float32, error) {
+	if !d.Ready() {
+		return nil, ErrNotReady
+	}
+	feats := d.feat[len(d.feat)-FeatWindow*FeatDim:]
+	if mc, ok := d.inf.(MultiClassifier); ok {
+		scores, err := mc.ClassifyAll(feats)
+		if err != nil {
+			return nil, fmt.Errorf("wakeword: classify all: %w", err)
+		}
+		return scores, nil
+	}
+	s, err := d.inf.Classify(feats)
+	if err != nil {
+		return nil, fmt.Errorf("wakeword: classify: %w", err)
+	}
+	return []float32{s}, nil
+}
+
+// ModelNames returns the classifier names in ScoreAll order, or nil if single-head.
+func (d *Detector) ModelNames() []string {
+	if mc, ok := d.inf.(MultiClassifier); ok {
+		return mc.ModelNames()
+	}
+	return nil
 }
 
 // bufferRaw appends to the raw ring, trimming from the front at rawBufMax.

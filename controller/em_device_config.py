@@ -8,11 +8,15 @@ config routes.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 import em_config_types
 import em_console_pw
+import em_db as db
 import em_esphome
+import em_oww_metadata
+import em_oww_models
 import em_oww_sync
 import em_scenes
 import em_shadow
@@ -41,10 +45,20 @@ async def apply_live_config(device_id: str, live, effective: dict) -> None:
     await live.send_control({"type": "config", **effective})
     if "owwThreshold" in effective:
         live.oww_threshold = float(effective["owwThreshold"])
-    if "owwModel" in effective:
-        live.oww_model = effective["owwModel"]
-        # Refresh HA's wake-word dropdown.
-        await em_esphome.update_oww_model(device_id, effective["owwModel"])
+    if "owwSecondaryThreshold" in effective:
+        live.oww_secondary_threshold = float(effective["owwSecondaryThreshold"])
+    if "owwSecondaryModel" in effective:
+        live.oww_secondary_model = (effective["owwSecondaryModel"] or "").strip()
+    if "owwModel" in effective or "owwSecondaryModel" in effective:
+        if "owwModel" in effective:
+            live.oww_model = effective["owwModel"]
+        # Refresh HA's wake-word dropdown once no model is held back pending
+        # on-device installation (otherwise a held-back value would bounce HA
+        # and revert a selection HA just sent).
+        if not pending_model:
+            await em_esphome.update_oww_model(
+                device_id, live.oww_model, live.oww_secondary_model
+            )
     if pending_model:
         # The device is still on its previous wake word, still scoring
         # locally, still answering. Install, then switch.
@@ -191,6 +205,45 @@ def validate_console_timeout(config: dict) -> str | None:
         return (f"{_CONSOLE_TMOUT_KEY} must be 0 (no timeout) or 1-"
                 f"{_CONSOLE_TMOUT_MAX} minutes, got {v}")
     return None
+
+
+def set_ha_wake_words(device, resolved: list[str]) -> None:
+    """Apply HA's VoiceAssistantSetConfiguration model list (1-2 raw models).
+
+    Updates the live ESPHome server state synchronously so HA's immediate
+    configuration re-read sees the new active_wake_words with zero bounce,
+    then persists into the device's per-device `wakeword` section override
+    and pushes live config (using install-before-switch when on-device).
+    """
+    primary = resolved[0]
+    secondary = resolved[1] if len(resolved) > 1 else ""
+    if primary == device.oww_model and secondary == device.oww_secondary_model:
+        return
+    p_id = em_oww_models.prediction_key(primary)
+    s_id = em_oww_models.prediction_key(secondary) if secondary else ""
+    srv = em_esphome.get_server(device.device_id)
+    if srv is not None:
+        cat_info = {wid: info for _, wid, info in getattr(srv, "oww_catalogue", ())}
+        p_info = cat_info.get(p_id) or em_oww_metadata.from_metadata(primary, {})
+        s_info = (cat_info.get(s_id) or em_oww_metadata.from_metadata(secondary, {})) if s_id else None
+        srv.oww_model_id, srv.oww_model_info = p_id, p_info
+        srv.oww_secondary_model_id, srv.oww_secondary_model_info = s_id, s_info
+        sat = srv.get_satellite()
+        if sat is not None:
+            sat.oww_model_id, sat.oww_model_info = p_id, p_info
+
+    async def _persist() -> None:
+        loop = asyncio.get_event_loop()
+        eff = await loop.run_in_executor(None, db.get_effective_device_config, device.device_id)
+        secs = list(await loop.run_in_executor(None, db.get_device_config_sections, device.device_id))
+        updated = {**eff, "owwModel": primary, "owwSecondaryModel": secondary}
+        if "wakeword" not in secs:
+            secs.append("wakeword")
+            await loop.run_in_executor(None, db.set_device_config_sections, device.device_id, secs)
+        await loop.run_in_executor(None, db.set_device_config, device.device_id, updated)
+        await apply_live_config(device.device_id, device, updated)
+
+    em_tasks.spawn(_persist())
 
 
 def dropped_keys(incoming: dict, stored: dict) -> list[str]:

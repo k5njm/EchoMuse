@@ -1455,13 +1455,15 @@ def test_wake_word_phrase_is_sent_and_matches_what_we_advertise():
 
     advertised = re.search(r"api_pb2\.VoiceAssistantWakeWord\((.*?)\)", src, re.S)
     assert advertised, "VoiceAssistantWakeWord advertisement not found"
-    assert "self.oww_model_info.name" in advertised.group(1), (
+    assert "wake_word=" in advertised.group(1) and ".name" in advertised.group(1), (
         "the advertised wake_word must come from the connection metadata, "
         "the same source as the phrase we send")
 
     assert 'satellite.oww_model_info.name' in src, (
         "the phrase must use the same connection metadata — a second spelling "
         "is how it drifts from what we advertised")
+    assert "em_multiwake.catalogue_names(" in src, (
+        "multi-wake phrase resolution must read the advertised metadata table")
 
 
 def test_button_turns_claim_no_wake_word():
@@ -1471,12 +1473,12 @@ def test_button_turns_claim_no_wake_word():
     interceptor with a wake word nobody spoke. aioesphomeapi maps "" back to
     None, so an empty string is the protocol's way to say "none".
     """
+    import em_multiwake
     src = (CONTROLLER / "em_esphome.py").read_text()
-    gate = re.search(r'wake_word_phrase\s*=\s*\((.*?)else ""', src, re.S)
-    assert gate, "the wake_word_phrase gate was not found"
-    assert 'trigger_label.startswith("wakeword")' in gate.group(1), (
-        "the phrase must be gated on the trigger being a wake word, so button "
-        "turns send \"\"")
+    assert "em_multiwake.resolve_wake_word_phrase(" in src
+    assert em_multiwake.resolve_wake_word_phrase("button", None, "hey jarvis") == ""
+    assert em_multiwake.resolve_wake_word_phrase("wakeword(0.9)", None, "hey jarvis") == "hey jarvis"
+    assert em_multiwake.resolve_wake_word_phrase("barge-in", {"model": "hey_glados"}, "hey home") == "hey glados"
 
 
 def test_a_run_ha_never_started_ends_the_turn():

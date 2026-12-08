@@ -93,6 +93,16 @@ type Stats struct {
 	MaxGapMs   uint32
 }
 
+// modelState tracks per-classifier crossing state inside a multi-head Scorer.
+type modelState struct {
+	name      string
+	threshold float32
+	lastCross time.Time
+	prevAbove bool
+	prevAt    time.Time
+	runAts    []time.Time
+}
+
 // Scorer runs a Detector over pushed audio on its own goroutine.
 type Scorer struct {
 	det       *wakeword.Detector
@@ -105,6 +115,7 @@ type Scorer struct {
 	speakerActive  func() bool
 	refract        time.Duration
 	onCross        func(score, threshold float32, at time.Time)
+	onCrossModel   func(model string, score, threshold float32, at time.Time)
 
 	ch   chan queued
 	done chan struct{}
@@ -141,6 +152,7 @@ type Scorer struct {
 	mu        sync.Mutex
 	stats     Stats
 	ready     bool
+	models    []modelState
 	lastCross time.Time
 	// prevAbove is whether the previous scored frame cleared the bar in force,
 	// for the two-frame rule at the barge-in bar, and prevAt its capture time.
@@ -247,24 +259,79 @@ func (s *Scorer) traceFrame(score, bar float32, crossed bool) {
 // speaker was streaming at the instant the frame was SCORED, and by the time a
 // callback asks, playback may have ended.
 func NewScorer(inf wakeword.Inferer, threshold float32, onCross func(score, threshold float32, at time.Time)) *Scorer {
+	var onModel func(string, float32, float32, time.Time)
+	if onCross != nil {
+		onModel = func(_ string, score, bar float32, at time.Time) {
+			onCross(score, bar, at)
+		}
+	}
+	s := NewMultiScorer(inf, []string{""}, []float32{threshold}, onModel)
+	s.onCross = onCross
+	return s
+}
+
+// NewMultiScorer starts a scorer evaluating one or more classifier heads on a
+// shared feature pipeline. `names` and `thresholds` align with Detector.ScoreAll.
+func NewMultiScorer(inf wakeword.Inferer, names []string, thresholds []float32,
+	onCross func(model string, score, threshold float32, at time.Time)) *Scorer {
+	det := wakeword.New(inf)
+	if len(names) == 0 {
+		names = det.ModelNames()
+	}
+	if len(names) == 0 {
+		names = []string{""}
+	}
+	primaryThr := float32(0.5)
+	if len(thresholds) > 0 && thresholds[0] > 0 {
+		primaryThr = thresholds[0]
+	}
+	ms := make([]modelState, len(names))
+	for i, name := range names {
+		thr := primaryThr
+		if i < len(thresholds) && thresholds[i] > 0 {
+			thr = thresholds[i]
+		}
+		ms[i] = modelState{name: name, threshold: thr}
+	}
 	s := &Scorer{
-		det:       wakeword.New(inf),
-		threshold: threshold,
-		refract:   DefaultRefractory,
-		onCross:   onCross,
-		ch:        make(chan queued, queueFrames),
-		done:      make(chan struct{}),
-		quit:      make(chan struct{}),
+		det:          det,
+		threshold:    primaryThr,
+		refract:      DefaultRefractory,
+		onCrossModel: onCross,
+		models:       ms,
+		ch:           make(chan queued, queueFrames),
+		done:         make(chan struct{}),
+		quit:         make(chan struct{}),
 	}
 	go s.run()
 	return s
 }
 
-// SetThreshold updates the crossing threshold, which the controller can change
-// at any time via a config push.
+// SetThreshold updates the primary crossing threshold, which the controller
+// can change at any time via a config push.
 func (s *Scorer) SetThreshold(t float32) {
 	s.mu.Lock()
 	s.threshold = t
+	if len(s.models) > 0 {
+		s.models[0].threshold = t
+	}
+	s.mu.Unlock()
+}
+
+// SetThresholds updates per-classifier crossing thresholds live. Any entry
+// <= 0 inherits thresholds[0].
+func (s *Scorer) SetThresholds(thresholds []float32) {
+	s.mu.Lock()
+	if len(thresholds) > 0 && thresholds[0] > 0 {
+		s.threshold = thresholds[0]
+	}
+	for i := range s.models {
+		thr := s.threshold
+		if i < len(thresholds) && thresholds[i] > 0 {
+			thr = thresholds[i]
+		}
+		s.models[i].threshold = thr
+	}
 	s.mu.Unlock()
 }
 
@@ -478,7 +545,6 @@ func (s *Scorer) run() {
 		reset := s.resetReq
 		s.resetReq = false
 		threshold := s.effectiveThresholdLocked()
-		lowBar := threshold < s.threshold
 		s.stats.Threshold = threshold
 		s.mu.Unlock()
 
@@ -491,6 +557,10 @@ func (s *Scorer) run() {
 			s.ready = false
 			s.prevAbove = false
 			s.runAts = s.runAts[:0]
+			for i := range s.models {
+				s.models[i].prevAbove = false
+				s.models[i].runAts = s.models[i].runAts[:0]
+			}
 			s.hist, s.trace = nil, nil
 			s.mu.Unlock()
 		}
@@ -524,7 +594,7 @@ func (s *Scorer) run() {
 		s.mu.Lock()
 		s.ready = true
 		s.mu.Unlock()
-		score, err := s.det.Score()
+		scores, err := s.det.ScoreAll()
 		if err != nil {
 			s.recordErr(err)
 			continue
@@ -538,67 +608,80 @@ func (s *Scorer) run() {
 		}
 		s.mu.Lock()
 		s.stats.Frames++
-		if score > s.stats.MaxScore {
-			s.stats.MaxScore = score
-		}
-		// At the barge-in bar a single frame is not enough: that bar sits ~10x
-		// below the wake threshold and scores the assistant's own voice, and
-		// one frame there cut long answers off mid-sentence. Two consecutive
-		// frames, or one at the normal wake bar: the controller's
-		// em_barge.decide.
-		if lowBar {
-			s.bargeFrames++
-			s.bargeBar = threshold
-			if score > s.bargePeak {
+		bargeOn := s.bargeThreshold > 0 && s.speakerActive != nil && s.speakerActive()
+		bestIdx := -1
+		var bestMargin, bestScore, bestBar float32
+		bestAt := q.at
+		var maxFrameScore float32
+		traceBar := threshold
+		for i, score := range scores {
+			if i >= len(s.models) {
+				s.models = append(s.models, modelState{threshold: s.threshold})
+			}
+			ms := &s.models[i]
+			if score > maxFrameScore {
+				maxFrameScore = score
+			}
+			if score > s.stats.MaxScore {
+				s.stats.MaxScore = score
+			}
+			bar := ms.threshold
+			lowBar := bargeOn && s.bargeThreshold < ms.threshold
+			if lowBar {
+				bar = s.bargeThreshold
+			}
+			if i == 0 && lowBar {
+				s.bargeFrames++
+				s.bargeBar = bar
+			}
+			if lowBar && score > s.bargePeak {
 				s.bargePeak = score
 			}
-		}
-		above := score >= threshold
-		// At the normal bar a crossing needs minFrames consecutive frames (1 by
-		// default). run is the frames in the current run at that bar, trimmed to
-		// the last `need`; a frame below the bar, or any frame at the barge bar,
-		// ends it.
-		need := 1
-		if !lowBar && s.minFrames > 1 {
-			need = s.minFrames
-		}
-		if above && !lowBar {
-			s.runAts = append(s.runAts, q.at)
-			if len(s.runAts) > need {
-				copy(s.runAts, s.runAts[len(s.runAts)-need:])
-				s.runAts = s.runAts[:need]
+			above := score >= bar
+			need := 1
+			if !lowBar && s.minFrames > 1 {
+				need = s.minFrames
 			}
-		} else {
-			s.runAts = s.runAts[:0]
+			if above && !lowBar {
+				ms.runAts = append(ms.runAts, q.at)
+				if len(ms.runAts) > need {
+					copy(ms.runAts, ms.runAts[len(ms.runAts)-need:])
+					ms.runAts = ms.runAts[:need]
+				}
+			} else {
+				ms.runAts = ms.runAts[:0]
+			}
+			high := lowBar && s.minFrames <= 1 && score >= ms.threshold
+			crossed := (high || above && (!lowBar || ms.prevAbove) && (lowBar || len(ms.runAts) >= need)) &&
+				now.Sub(ms.lastCross) >= s.refract && now.Sub(s.lastCross) >= s.refract
+			at := q.at
+			if crossed && lowBar && ms.prevAbove {
+				at = ms.prevAt
+			} else if crossed && need > 1 {
+				at = ms.runAts[0]
+			}
+			ms.prevAbove, ms.prevAt = above, q.at
+			if crossed {
+				margin := score - bar
+				if bestIdx < 0 || margin > bestMargin || (margin == bestMargin && score > bestScore) {
+					bestIdx, bestMargin, bestScore, bestBar, bestAt = i, margin, score, bar, at
+				}
+			}
 		}
-		// One frame at the normal wake bar also crosses at the barge bar: under
-		// the echo a real wake word often holds that bar for a single frame
-		// (C95 at 3m, 2026-11-18), which the reply alone never reached.
-		// Not with minFrames > 1, where a wake needs that many frames anyway.
-		high := lowBar && s.minFrames <= 1 && score >= s.threshold
-		crossed := (high || above && (!lowBar || s.prevAbove) && (lowBar || len(s.runAts) >= need)) &&
-			now.Sub(s.lastCross) >= s.refract
-		// A crossing at the barge bar is dated from the first of its two
-		// frames (docs/listening.md). Dated from the second, the session
-		// started a frame late and lost "st" of "stop" (VVV, 2026-10-23). A
-		// multi-frame wake is dated from the first frame of the run for the
-		// same reason.
-		at := q.at
-		if crossed && lowBar && s.prevAbove {
-			at = s.prevAt
-		} else if crossed && need > 1 {
-			at = s.runAts[0]
-		}
-		s.prevAbove, s.prevAt = above, q.at
+		var crossedModel string
+		crossed := bestIdx >= 0
 		if crossed {
 			s.stats.Crossings++
 			s.lastCross = now
+			s.models[bestIdx].lastCross = now
+			crossedModel = s.models[bestIdx].name
+			traceBar = bestBar
 		}
-		s.traceFrame(score, threshold, crossed)
+		s.traceFrame(maxFrameScore, traceBar, crossed)
 		s.mu.Unlock()
 
-		if crossed && s.onCross != nil {
-			s.onCross(score, threshold, at)
+		if crossed && s.onCrossModel != nil {
+			s.onCrossModel(crossedModel, bestScore, bestBar, bestAt)
 		}
 	}
 }

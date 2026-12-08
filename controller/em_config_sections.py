@@ -31,7 +31,7 @@ SECTIONS: dict[str, dict] = {
     "wakeword": {
         "label": "Wake word",
         "keys": [
-            "owwModel", "owwThreshold", "owwSpeexNs",
+            "owwModel", "owwThreshold", "owwSecondaryModel", "owwSecondaryThreshold", "owwSpeexNs",
             "bargeInEnabled", "bargeInThreshold", "wakeArbitrationMs",
             "owwOnDevice", "wakeSound", "wakeSoundLevel",
             "wakeClipCapture", "wakeClipMinScore", "wakeClipKeep",

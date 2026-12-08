@@ -129,10 +129,12 @@ func (r *Runtime) Version() string { return r.version }
 // frames that are new (#893). Empty, missing or unusable, the stock model does
 // the work; see Inferer.StreamStatus.
 type Models struct {
-	Melspec         string
-	Embedding       string
-	Classifier      string
-	EmbeddingStream string
+	Melspec          string
+	Embedding        string
+	Classifier       string
+	ExtraClassifiers []string
+	ClassifierNames  []string
+	EmbeddingStream  string
 }
 
 type model struct {
@@ -244,12 +246,16 @@ func (r *Runtime) load(path, name string, o Options) (*model, error) {
 type Inferer struct {
 	rt            *Runtime
 	mel, emb, cls *model
+	extraCls      []*model
+	modelNames    []string
 
 	// Output buffers, reused across calls: inference runs 12.5 times a second
 	// forever, so the steady state must not allocate per frame. One per model,
 	// which is what lets Melspec's result stay valid across an Embed call —
 	// the parent package interleaves them.
 	melOut, embOut, clsOut []float32
+	extraOut               [][]float32
+	allScores              []float32
 
 	xnnpack bool
 
@@ -288,6 +294,22 @@ func (r *Runtime) NewInferer(m Models, o Options) (*Inferer, error) {
 		inf.Close()
 		return nil, err
 	}
+	for idx, path := range m.ExtraClassifiers {
+		if path == "" {
+			continue
+		}
+		extra, err := r.acquire(path, fmt.Sprintf("classifier[%d]", idx+1), o)
+		if err != nil {
+			inf.Close()
+			return nil, err
+		}
+		inf.extraCls = append(inf.extraCls, extra)
+		inf.extraOut = append(inf.extraOut, nil)
+	}
+	if len(m.ClassifierNames) == 1+len(inf.extraCls) {
+		inf.modelNames = append([]string(nil), m.ClassifierNames...)
+	}
+	inf.allScores = make([]float32, 1+len(inf.extraCls))
 	inf.openStream(r, m.EmbeddingStream, o)
 	return inf, nil
 }
@@ -429,7 +451,12 @@ func (i *Inferer) Close() error {
 			i.rt.release(m)
 		}
 	}
-	i.mel, i.emb, i.cls = nil, nil, nil
+	for _, m := range i.extraCls {
+		if m != nil {
+			i.rt.release(m)
+		}
+	}
+	i.mel, i.emb, i.cls, i.extraCls = nil, nil, nil, nil
 	if i.stream != nil {
 		i.rt.releaseStream(i.stream.sh)
 		i.stream = nil
@@ -506,6 +533,34 @@ func (i *Inferer) Classify(feats []float32) (float32, error) {
 	return out[0], nil
 }
 
+// ClassifyAll runs the primary and all extra classifier heads over one 16x96
+// feature window, returning scores in the same order as ModelNames().
+func (i *Inferer) ClassifyAll(feats []float32) ([]float32, error) {
+	s0, err := i.Classify(feats)
+	if err != nil {
+		return nil, err
+	}
+	if len(i.allScores) != 1+len(i.extraCls) {
+		i.allScores = make([]float32, 1+len(i.extraCls))
+	}
+	i.allScores[0] = s0
+	shape := [3]C.int64_t{1, wakeword.FeatWindow, wakeword.FeatDim}
+	for idx, m := range i.extraCls {
+		out, err := i.run(m, &i.extraOut[idx], feats, shape[:])
+		if err != nil {
+			return nil, err
+		}
+		if len(out) != 1 {
+			return nil, fmt.Errorf("ort: classify[%d] produced %d values, want 1", idx+1, len(out))
+		}
+		i.allScores[idx+1] = out[0]
+	}
+	return i.allScores, nil
+}
+
+// ModelNames returns the stem names for all loaded classifier heads.
+func (i *Inferer) ModelNames() []string { return i.modelNames }
+
 // run is the single path into C: it hands ORT a pointer to Go memory (read
 // only for the duration of the call, which cgo permits for a slice of
 // non-pointer data) and copies the malloc'd output into the caller's reusable
@@ -553,3 +608,4 @@ func cBool(b bool) C.int {
 // Compile-time proof that this package satisfies the interface the streaming
 // pipeline is written against.
 var _ wakeword.Inferer = (*Inferer)(nil)
+var _ wakeword.MultiClassifier = (*Inferer)(nil)

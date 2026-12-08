@@ -72,6 +72,7 @@ import websockets
 from websockets.asyncio.server import ServerConnection as WebSocketServerProtocol
 
 import em_db as db
+import em_device_config
 import em_events
 import em_credentials
 import em_process_stats
@@ -493,8 +494,8 @@ async def handle_control(ws: WebSocketServerProtocol, secure: bool = False):
         if device.sendspin_capable and row["label"]:
             config = {**config, "sendspinName": row["label"]}
         await device.send_control({"type": "config", **config})
-        device.oww_threshold = float(config.get("owwThreshold", em_device.OWW_THRESHOLD))
-        device.oww_model     = config.get("owwModel", f"{em_device.OWW_MODEL}_v0.1")
+        device.oww_threshold = float(config.get("owwThreshold", em_device.OWW_THRESHOLD)); device.oww_secondary_threshold = float(config.get("owwSecondaryThreshold", 0.0))
+        device.oww_model = config.get("owwModel", f"{em_device.OWW_MODEL}_v0.1"); device.oww_secondary_model = (config.get("owwSecondaryModel", "") or "").strip()
         device.wake_arb_ms   = int(config.get("wakeArbitrationMs", 300))
         device.mic_gain_db   = float(config.get("micGainDb", 24))
         device.adc_gains     = (int(config.get("adcMicpga", 40)),
@@ -733,7 +734,7 @@ async def handle_control(ws: WebSocketServerProtocol, secure: bool = False):
             ring_alarm=_ring_alarm,
             stop_alarm=_stop_alarm,
             start_conversation=_start_conversation,
-            set_wake_word=_set_wake_word,
+            set_wake_word=_set_wake_word, set_wake_words=lambda m, _d=_device_ref: em_device_config.set_ha_wake_words(_d, m),
             wake_word_enabled=device.wake_word_enabled,
         )
         # #776: firmware that can honour the stored choice again (an upgrade)
@@ -752,7 +753,7 @@ async def handle_control(ws: WebSocketServerProtocol, secure: bool = False):
         # creation — refresh it from the config we just loaded so HA's
         # wake-word dropdown tracks dashboard changes across controller
         # restarts too.
-        await esphome.update_oww_model(device_id, device.oww_model)
+        await esphome.update_oww_model(device_id, device.oww_model, device.oww_secondary_model)
         # BT proxy: mark the device online (brings its proxy listener up if
         # enabled) and reconcile against current config — covers devices
         # approved or toggled while they were offline.
