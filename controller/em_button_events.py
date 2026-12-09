@@ -14,6 +14,7 @@ import em_db as db
 import em_dbwriter
 import em_device
 import em_esphome as esphome
+import em_intercom
 import em_leds
 import em_tasks
 import em_turn
@@ -36,6 +37,18 @@ async def handle_button_event(device: em_device.Device, event: dict):
         if device.timer_alarm_task is not None:
             log.info(f"[{device.device_id}] Dot button — dismissing timer alarm")
             await esphome.dismiss_timer_alarm(device.device_id)
+            return
+
+        # Active intercom: single tap drops THIS room (ending all if <= 1 left);
+        # long press ends the intercom for ALL rooms immediately.
+        if em_intercom.is_participant(device.device_id):
+            held_ms_ic = event.get("heldMs") or 0
+            if held_ms_ic >= esphome.BUTTON_HOLD_MS:
+                log.info(f"[{device.device_id}] Dot button hold ({held_ms_ic}ms) — stopping intercom for all rooms")
+                await em_intercom.stop(reason=f"button_hold:{device.device_id}")
+            else:
+                log.info(f"[{device.device_id}] Dot button tap — dropping room from intercom")
+                await em_intercom.drop_device(device.device_id, reason="button_tap")
             return
 
         # A HOLD is a separate gesture, forwarded to HA rather than starting a

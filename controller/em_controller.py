@@ -107,6 +107,7 @@ import em_loglevel
 import em_leds
 import em_playback
 import em_alarm
+import em_intercom
 import em_link_gate
 import em_turn
 import em_wake_listen
@@ -877,6 +878,7 @@ async def handle_control(ws: WebSocketServerProtocol, secure: bool = False):
                 # an offline device rather than up to one stats report stale.
                 em_dbwriter.submit(db.touch_device_seen, device.device_id)
                 em_state.devices.pop(device.device_id, None)
+                em_tasks.spawn(em_intercom.on_device_disconnect(device.device_id))
                 # #315: the services stay up for a grace window instead of
                 # being torn down immediately — a four-second link blip used
                 # to deregister the HA entities, drop the BLE proxy and kill

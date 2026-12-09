@@ -116,6 +116,40 @@ func WakeCue(sampleRate int, peakDBFS float64) []float64 {
 	return out
 }
 
+// IntercomInCue renders a gentle rising 3-note chime (C5 -> E5 -> G5) played on
+// target Echoes before full-duplex intercom audio opens, clearly distinct from
+// the 2-note wake tone.
+func IntercomInCue(sampleRate int, peakDBFS float64) []float64 {
+	fs := float64(sampleRate)
+	amp := math.Pow(10, peakDBFS/20.0) * 32768.0
+	gap := int(fs * 20.0 / 1000.0)
+	n1 := note(fs, 523.25, 80.0, amp*0.85) // C5
+	n2 := note(fs, 659.25, 80.0, amp*0.92) // E5
+	n3 := note(fs, 783.99, 140.0, amp)     // G5
+	out := make([]float64, 0, len(n1)+gap+len(n2)+gap+len(n3))
+	out = append(out, n1...)
+	out = append(out, make([]float64, gap)...)
+	out = append(out, n2...)
+	out = append(out, make([]float64, gap)...)
+	out = append(out, n3...)
+	return out
+}
+
+// IntercomOutCue renders a soft falling 2-note chime (G5 -> C5) when a room
+// leaves or closes an intercom call.
+func IntercomOutCue(sampleRate int, peakDBFS float64) []float64 {
+	fs := float64(sampleRate)
+	amp := math.Pow(10, peakDBFS/20.0) * 32768.0
+	gap := int(fs * 20.0 / 1000.0)
+	n1 := note(fs, 783.99, 80.0, amp*0.90) // G5
+	n2 := note(fs, 523.25, 130.0, amp*0.85) // C5
+	out := make([]float64, 0, len(n1)+gap+len(n2))
+	out = append(out, n1...)
+	out = append(out, make([]float64, gap)...)
+	out = append(out, n2...)
+	return out
+}
+
 // VolumeCue renders the physical-volume-button confirmation tone. volumeGain
 // is the linear gain for the NEW device volume (speaker.VolumeGain at the call
 // site). The cue mixer sits after software volume, so the gain is baked into

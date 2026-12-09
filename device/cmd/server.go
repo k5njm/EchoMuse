@@ -651,15 +651,32 @@ func main() {
 		syncListenState(dataClient, controlClient, false)
 	})
 
-	// Wake sound on request (#120), for wakes outside a private-listening
-	// session; the controller sends it only once the wake has won
-	// arbitration. A session's wake sound plays on its listen_ack instead.
+	// Wake sound on request (#120), plus intercom courtesy chimes.
 	controlClient.OnPlayCue(func(name string) {
-		if name != "wake" {
+		switch name {
+		case "wake":
+			playWakeCue(pcmSpeaker)
+		case "intercom_in":
+			playIntercomCue(pcmSpeaker, true)
+		case "intercom_out":
+			playIntercomCue(pcmSpeaker, false)
+		default:
 			log.Printf("[cue] unknown cue %q — ignored", name)
+		}
+	})
+
+	// Full-duplex LAN intercom: stream AEC-cancelled 0x01 mic frames continuously
+	// while keeping on-device wake-word detection and physical Mute intact.
+	controlClient.OnIntercom(func(active bool) {
+		if active && s.IsMuted() {
+			log.Println("[intercom] intercom_start while muted — staying listen-only")
+			dataClient.SetIntercom(false)
 			return
 		}
-		playWakeCue(pcmSpeaker)
+		dataClient.SetIntercom(active)
+		if active && !s.IsMuted() {
+			dataClient.StartMic(false)
+		}
 	})
 
 	// Identify (#860): the dashboard asks which Echo this is, and the device
@@ -1489,6 +1506,22 @@ var wakeCues = func() map[string][]float64 {
 	return m
 }()
 
+var intercomInCues = func() map[string][]float64 {
+	m := make(map[string][]float64, len(cue.Levels))
+	for _, lv := range cue.Levels {
+		m[lv] = cue.IntercomInCue(speakerRate, cue.LevelDBFS(lv))
+	}
+	return m
+}()
+
+var intercomOutCues = func() map[string][]float64 {
+	m := make(map[string][]float64, len(cue.Levels))
+	for _, lv := range cue.Levels {
+		m[lv] = cue.IntercomOutCue(speakerRate, cue.LevelDBFS(lv))
+	}
+	return m
+}()
+
 // playWakeCue plays the wake sound at its configured level, if it is on.
 // Anything unrecognised plays medium.
 func playWakeCue(spk *speaker.PcmSpeaker) {
@@ -1499,6 +1532,24 @@ func playWakeCue(spk *speaker.PcmSpeaker) {
 	c, ok := wakeCues[level]
 	if !ok {
 		c = wakeCues[cue.LevelMedium]
+	}
+	spk.PlayCue(c)
+}
+
+// playIntercomCue always plays the intercom courtesy chime (regardless of wakeSound)
+// at the device's configured cue level so rooms are always alerted when intercom starts/ends.
+func playIntercomCue(spk *speaker.PcmSpeaker, opening bool) {
+	if spk == nil {
+		return
+	}
+	_, level := config.Get().WakeSoundSetting()
+	table := intercomOutCues
+	if opening {
+		table = intercomInCues
+	}
+	c, ok := table[level]
+	if !ok {
+		c = table[cue.LevelMedium]
 	}
 	spk.PlayCue(c)
 }

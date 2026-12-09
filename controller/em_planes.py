@@ -16,6 +16,7 @@ import websockets
 import em_ble_proxy
 import em_db as db
 import em_esphome as esphome
+import em_intercom
 import em_link_gate
 import em_listen
 import em_shellplane
@@ -179,6 +180,13 @@ async def handle_data(ws: WebSocketServerProtocol, secure: bool = False):
                     continue
                 _now = asyncio.get_event_loop().time()
                 pcm = raw[em_wire.MIC_HEADER_LEN:]
+                if (
+                    em_intercom.is_participant(device.device_id)
+                    and not device.oww_paused.is_set()
+                ):
+                    device.frames_seen_this_connection = True
+                    em_intercom.feed_mic_pcm(device.device_id, pcm)
+                    continue
                 # Keep bounded pre-roll only while capture is enabled. The
                 # capture object owns the ring and post-roll limits.
                 if device.wake_clip_capture or device.wake_capture.active is not None:

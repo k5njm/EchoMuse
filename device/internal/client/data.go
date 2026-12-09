@@ -217,6 +217,10 @@ type DataClient struct {
 	// before it ever reaches StartMic.
 	micWanted     bool
 	micWantedLock bool
+	// intercomActive streams AEC-cancelled 0x01 frames continuously to the
+	// controller while keeping local wake-word scoring active. Cleared on
+	// intercom_stop or disconnect so a controller crash never leaves a hot mic.
+	intercomActive atomic.Bool
 
 	// onTurnEnded is told when a bounded (lockMic) turn stream ENDS ITSELF —
 	// the no-speech timeout — rather than being stopped. See turnEndedItself.
@@ -622,6 +626,18 @@ func (d *DataClient) OpenListen(crossAt time.Time) (session uint32, ok bool) {
 	return d.listenGate.Open(crossAt, time.Now())
 }
 
+// SetIntercom enables or disables continuous AEC-cancelled 0x01 mic streaming
+// for full-duplex LAN intercom. Physical Mute remains device-sovereign.
+func (d *DataClient) SetIntercom(active bool) {
+	prev := d.intercomActive.Swap(active)
+	if prev != active {
+		log.Printf("[intercom] continuous mic streaming %v -> %v", prev, active)
+	}
+}
+
+// IntercomActive reports whether full-duplex intercom streaming is active.
+func (d *DataClient) IntercomActive() bool { return d.intercomActive.Load() }
+
 // routeWakeFrame decides what of one wake-stream frame leaves the device
 // (docs/listening.md): in ListenStream every frame is sent; in ListenLocal
 // only an open session's audio, through the gate; in ListenDegraded, or any
@@ -632,6 +648,17 @@ func (d *DataClient) OpenListen(crossAt time.Time) (session uint32, ok bool) {
 // was enforced by review alone until then.
 func (d *DataClient) routeWakeFrame(state string, chunk []byte, at time.Time,
 	send func([]byte), sendListen func(uint32, []byte)) {
+	if d.IntercomActive() {
+		send(chunk)
+		if state == ListenLocal {
+			out, session, end := d.listenGate.Push(chunk, at)
+			d.endListen(end)
+			for _, f := range out {
+				sendListen(session, f)
+			}
+		}
+		return
+	}
 	switch state {
 	case ListenLocal:
 		out, session, end := d.listenGate.Push(chunk, at)
@@ -986,6 +1013,7 @@ func (d *DataClient) connect(ctx context.Context, baseURL string) error {
 		d.micMu.Lock()
 		owned := d.micActive && d.micConn == conn
 		if owned {
+			d.SetIntercom(false)
 			close(d.micStopCh)
 			d.micActive = false
 		}
