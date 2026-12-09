@@ -83,20 +83,23 @@ def test_the_wake_word_defaults_to_listening():
 def test_the_picker_reads_back_the_truth():
     """HA's picker shows what we report, so it must never report the model while off."""
     src = ESPHOME.read_text()
-    cfg = _block(src, "isinstance(msg, api_pb2.VoiceAssistantConfigurationRequest)",
+    cfg = _block(src, "def _wake_word_config_response(", "\n    def ")
+    assert "em_multiwake.wake_config_payload(" in cfg
+    mw_src = (ESPHOME.parent / "em_multiwake.py").read_text()
+    assert "if enabled else []" in _block(mw_src, "def wake_config_payload(", "\n\n")
+    req = _block(src, "isinstance(msg, api_pb2.VoiceAssistantConfigurationRequest)",
                  "\n        if isinstance(msg, ")
-    assert "active_wake_words=[self.oww_model_id] if enabled else []" in cfg
-    assert "wake_word_enabled" in cfg
+    assert "wake_word_enabled" in req
 
 
 def test_the_picker_turns_detection_on_and_off():
-    """Meaning comes from em_wakeword.requested_on; a decline is logged, not applied."""
+    """Meaning comes from em_multiwake/em_wakeword; a decline is logged, not applied."""
     src = ESPHOME.read_text()
-    setcfg = _block(src, "isinstance(msg, api_pb2.VoiceAssistantSetConfiguration)",
-                    "\n        if isinstance(msg, ")
-    assert "em_wakeword.requested_on(requested, self.oww_model_id)" in setcfg
-    assert "if want is None:" in setcfg
-    assert "self._apply_wake_word(want)" in setcfg
+    setcfg = _block(src, "def _handle_set_wake_config(", "\n    def ")
+    assert "em_multiwake.apply_ha_wake_selection(" in setcfg
+    assert "em_wakeword.requested_on" in setcfg
+    assert "self._apply_wake_word(" in setcfg
+    assert "log.warning(" in setcfg
 
 
 def test_the_picker_write_is_applied_before_the_handler_yields():

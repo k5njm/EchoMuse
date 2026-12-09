@@ -1299,12 +1299,28 @@ func applyAecConfig(canceller *aec.Canceller, dataClient *client.DataClient) {
 // changed" is the difference between a stable shadow run and one that is
 // perpetually warming up.
 var shadowState struct {
-	mode    string
-	model   string
-	lastErr string
+	mode      string
+	model     string
+	secondary string
+	lastErr   string
 	// streamSig is the streaming embedding file the running scorer was
 	// built beside (shadow.StreamFileSig), so one installed later is noticed.
 	streamSig string
+}
+
+func wakeSpecs(snap config.ConfigMessage) ([]shadow.ClassifierSpec, []float32) {
+	primaryThr := float32(snap.OwwThreshold)
+	specs := []shadow.ClassifierSpec{{Model: snap.OwwModel, Threshold: primaryThr}}
+	thrs := []float32{primaryThr}
+	if snap.OwwSecondaryModel != nil && *snap.OwwSecondaryModel != "" {
+		secThr := primaryThr
+		if snap.OwwSecondaryThreshold != nil && *snap.OwwSecondaryThreshold > 0 {
+			secThr = float32(*snap.OwwSecondaryThreshold)
+		}
+		specs = append(specs, shadow.ClassifierSpec{Model: *snap.OwwSecondaryModel, Threshold: secThr})
+		thrs = append(thrs, secThr)
+	}
+	return specs, thrs
 }
 
 // applyShadowConfig starts, stops or re-points on-device wake word scoring from
@@ -1319,6 +1335,11 @@ func applyShadowConfig(dc *client.DataClient, cc *client.ControlClient,
 	spk *speaker.PcmSpeaker, srv *server.Server) {
 	snap := config.Get().Snapshot()
 	mode, model := snap.OwwOnDevice, snap.OwwModel
+	secondary := ""
+	if snap.OwwSecondaryModel != nil {
+		secondary = *snap.OwwSecondaryModel
+	}
+	specs, thrs := wakeSpecs(snap)
 	threshold := float32(snap.OwwThreshold)
 
 	if mode == config.OnDeviceOff {
@@ -1326,25 +1347,25 @@ func applyShadowConfig(dc *client.DataClient, cc *client.ControlClient,
 			dc.SetShadowScorer(nil)
 			log.Printf("[shadow] on-device wake word disabled")
 		}
-		shadowState.mode, shadowState.model, shadowState.lastErr = mode, model, ""
+		shadowState.mode, shadowState.model, shadowState.secondary, shadowState.lastErr = mode, model, secondary, ""
 		return
 	}
 
-	// Already running for this model: thresholds and the mode change live.
+	// Already running for this model set: thresholds and the mode change live.
 	// Unless the streaming embedding model has appeared or changed since the
 	// scorer was built (#893): the controller installs it after connect and
 	// then pushes the config, and this is where that takes effect.
 	streamSig := shadow.StreamFileSig()
 	if sc := dc.ShadowScorer(); sc != nil && shadowState.model == model &&
-		shadowState.streamSig == streamSig {
-		sc.SetThreshold(threshold)
+		shadowState.secondary == secondary && shadowState.streamSig == streamSig {
+		sc.SetThresholds(thrs)
 		sc.SetMinFrames(snap.OwwMinFrames)
 		if snap.BargeInEnabled != nil && *snap.BargeInEnabled && spk != nil {
 			sc.SetBargeThreshold(float32(snap.BargeInThreshold), speakerPlaying(spk))
 		} else {
 			sc.SetBargeThreshold(0, nil)
 		}
-		syncReplyTaps(dc, cc, spk, srv, model, threshold, false)
+		syncReplyTaps(dc, cc, spk, srv, specs, thrs, false)
 		if shadowState.mode != mode {
 			shadowState.mode = mode
 			log.Printf("[shadow] mode now %q (%s)", mode, actsOnCrossings(mode))
@@ -1356,8 +1377,8 @@ func applyShadowConfig(dc *client.DataClient, cc *client.ControlClient,
 	// between "shadow" and "on" costs nothing: the scorer is identical in
 	// both and rebuilding it would reload a 12MB runtime and open a fresh
 	// ~1.28s not-ready window every time someone changed their mind.
-	sc, err := shadow.Open(model, threshold, func(score, crossed float32, at time.Time) {
-		onWakeCrossing(cc, dc, spk, srv, score, crossed, at)
+	sc, err := shadow.OpenMulti(specs, func(hitModel string, score, crossed float32, at time.Time) {
+		onWakeCrossing(cc, dc, spk, srv, hitModel, score, crossed, at)
 	})
 	if err != nil {
 		if msg := err.Error(); msg != shadowState.lastErr {
@@ -1365,7 +1386,7 @@ func applyShadowConfig(dc *client.DataClient, cc *client.ControlClient,
 			log.Printf("[shadow] not started: %v", err)
 		}
 		dc.SetShadowScorer(nil)
-		shadowState.mode, shadowState.model = mode, model
+		shadowState.mode, shadowState.model, shadowState.secondary = mode, model, secondary
 		return
 	}
 	sc.SetMinFrames(snap.OwwMinFrames)
@@ -1379,8 +1400,8 @@ func applyShadowConfig(dc *client.DataClient, cc *client.ControlClient,
 		benchScorer(sc, spk)
 	}
 	dc.SetShadowScorer(sc)
-	syncReplyTaps(dc, cc, spk, srv, model, threshold, true)
-	shadowState.mode, shadowState.model, shadowState.lastErr = mode, model, ""
+	syncReplyTaps(dc, cc, spk, srv, specs, thrs, true)
+	shadowState.mode, shadowState.model, shadowState.secondary, shadowState.lastErr = mode, model, secondary, ""
 	shadowState.streamSig = streamSig
 	bargeNote := "barge-in off"
 	if snap.BargeInEnabled != nil && *snap.BargeInEnabled {
@@ -1396,7 +1417,7 @@ func applyShadowConfig(dc *client.DataClient, cc *client.ControlClient,
 // it goes to onWakeCrossing, where a second crossing inside an open session
 // is refused.
 func syncReplyTaps(dc *client.DataClient, cc *client.ControlClient, spk *speaker.PcmSpeaker,
-	srv *server.Server, model string, threshold float32, rebuild bool) {
+	srv *server.Server, specs []shadow.ClassifierSpec, thrs []float32, rebuild bool) {
 	snap := config.Get().Snapshot()
 	n := board.CurrentLayout().Mics.ReplyTaps
 	if n <= 0 || spk == nil || snap.BargeInEnabled == nil || !*snap.BargeInEnabled {
@@ -1408,7 +1429,7 @@ func syncReplyTaps(dc *client.DataClient, cc *client.ControlClient, spk *speaker
 	}
 	bar := float32(snap.BargeInThreshold)
 	tune := func(sc *shadow.Scorer) {
-		sc.SetThreshold(threshold)
+		sc.SetThresholds(thrs)
 		sc.SetMinFrames(snap.OwwMinFrames)
 		// Fed only while a reply plays, so always at the barge bar.
 		sc.SetBargeThreshold(bar, func() bool { return true })
@@ -1421,8 +1442,8 @@ func syncReplyTaps(dc *client.DataClient, cc *client.ControlClient, spk *speaker
 	}
 	var scs []*shadow.Scorer
 	for i := 0; i < n; i++ {
-		sc, err := shadow.Open(model, threshold, func(score, crossed float32, at time.Time) {
-			onWakeCrossing(cc, dc, spk, srv, score, crossed, at)
+		sc, err := shadow.OpenMulti(specs, func(hitModel string, score, crossed float32, at time.Time) {
+			onWakeCrossing(cc, dc, spk, srv, hitModel, score, crossed, at)
 		})
 		if err != nil {
 			log.Printf("[taps] scorer %d not started: %v", i, err)
@@ -1542,23 +1563,23 @@ var localDuck *speaker.LocalDuck
 
 func onWakeCrossing(cc *client.ControlClient, dc *client.DataClient,
 	spk *speaker.PcmSpeaker, srv *server.Server,
-	score, crossed float32, at time.Time) {
+	hitModel string, score, crossed float32, at time.Time) {
 	ageMs := time.Since(at).Milliseconds()
 	if config.Get().Snapshot().OwwOnDevice != config.OnDeviceOn {
-		cc.SendOwwShadowCross(score, ageMs)
+		cc.SendOwwShadowCross(score, ageMs, hitModel)
 		return
 	}
 	if srv != nil && srv.IsMuted() {
 		// Still reported, because a crossing while muted is real data about
 		// the detector and shadow mode would have recorded it. It just does
 		// not become a turn.
-		cc.SendOwwShadowCross(score, ageMs)
-		log.Printf("[shadow] wake %.3f suppressed — muted", score)
+		cc.SendOwwShadowCross(score, ageMs, hitModel)
+		log.Printf("[shadow] wake %s %.3f suppressed — muted", hitModel, score)
 		return
 	}
 	if !config.Get().WakeWordOn() {
-		cc.SendOwwShadowCross(score, ageMs)
-		log.Printf("[shadow] wake %.3f suppressed — wake word off", score)
+		cc.SendOwwShadowCross(score, ageMs, hitModel)
+		log.Printf("[shadow] wake %s %.3f suppressed — wake word off", hitModel, score)
 		return
 	}
 	var session uint32
@@ -1607,7 +1628,7 @@ func onWakeCrossing(cc *client.ControlClient, dc *client.DataClient,
 	if ok {
 		lv = &client.WakeLevel{Level: level, Peak: peak}
 	}
-	cc.SendOwwWake(score, crossed, at, session, dc.ListenFloor(), barge, lv)
+	cc.SendOwwWake(score, crossed, at, session, dc.ListenFloor(), barge, lv, hitModel)
 }
 
 // syncListenState resolves what the device does with its wake stream and

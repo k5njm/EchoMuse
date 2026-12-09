@@ -53,18 +53,20 @@ def trim_raw_buffer(model):
     return model
 
 
-async def acquire_wake_model(device: "em_device.Device", name: str, speex: bool):
-    """Return the device's wake model, reusing the cached one when the wake word
-    and speex setting are unchanged, else building a fresh one and replacing any
-    previous entry for this device (#512).
+def _normalise_models(names) -> tuple[str, ...]:
+    if isinstance(names, str):
+        return (names,)
+    return tuple(n for n in names if n)
 
-    A cache hit is reset() so a reused model is indistinguishable from a fresh
-    build; a miss is a freshly constructed model (already noise-seeded), so it
-    is NOT reset. Either way the caller's WarmupGate stays un-warmed, which is
-    correct for both."""
+
+async def acquire_wake_model(device: "em_device.Device", name, speex: bool):
+    """Return the device's wake model, reusing the cached one when the wake word
+    set and speex setting are unchanged, else building a fresh one and replacing
+    any previous entry for this device (#512)."""
     loop = asyncio.get_event_loop()
+    models = _normalise_models(name)
     cached = em_state.oww_models.get(device.device_id)
-    if cached is not None and cached[0] == name and cached[1] == speex:
+    if cached is not None and cached[0] == models and cached[1] == speex:
         model = cached[2]
         await reset_model(model)
         trim_raw_buffer(model)
@@ -72,27 +74,26 @@ async def acquire_wake_model(device: "em_device.Device", name: str, speex: bool)
     model = await loop.run_in_executor(
         None,
         lambda: trim_raw_buffer(em_oww_models.model_class()(
-            wakeword_models=[name],
+            wakeword_models=list(models),
             enable_speex_noise_suppression=speex,
         )),
     )
-    em_state.oww_models[device.device_id] = (name, speex, model)
+    em_state.oww_models[device.device_id] = (models, speex, model)
     em_state.live_oww_models.add(model)
     return model
 
 
-async def acquire_barge_model(device: "em_device.Device", name: str):
+async def acquire_barge_model(device: "em_device.Device", name):
     """Return the device's barge-in model, reusing the cached one when the wake
-    word is unchanged, else building a fresh one and replacing any previous
-    entry (#512). The barge watcher resets the model itself after acquiring it,
-    so no reset here. The barge watcher is gated by voice_lock (one turn per
-    device), so two barge watchers never score one model concurrently."""
+    word set is unchanged, else building a fresh one and replacing any previous
+    entry (#512)."""
+    models = _normalise_models(name)
     cached = em_state.oww_barge_models.get(device.device_id)
-    if cached is not None and cached[0] == name:
+    if cached is not None and cached[0] == models:
         return cached[1]
     model = await asyncio.get_event_loop().run_in_executor(
-        None, lambda: trim_raw_buffer(em_oww_models.model_class()(wakeword_models=[name]))
+        None, lambda: trim_raw_buffer(em_oww_models.model_class()(wakeword_models=list(models)))
     )
-    em_state.oww_barge_models[device.device_id] = (name, model)
+    em_state.oww_barge_models[device.device_id] = (models, model)
     em_state.live_oww_models.add(model)
     return model

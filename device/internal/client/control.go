@@ -1369,7 +1369,7 @@ func capabilities() []string {
 		"oww_shadow", "oww_trigger", "button_hold", "audio_mix",
 		"aec_hw_ref", "oww_local_only", "output_chain", "wake_cue", "volume_cue", "remote_volume_arc",
 		"response_level", "wake_mic", "pairing",
-		"wake_word_off", "sendspin", "identify_ring", "ble_connect"}
+		"wake_word_off", "sendspin", "identify_ring", "multi_wake", "ble_connect"}
 	if MicUnavailable() == "" {
 		caps = append(caps, "mic")
 	}
@@ -1516,12 +1516,16 @@ func (c *ControlClient) SendPlaybackStats(periods, underruns uint64, stats inter
 // ageMs is how long ago the crossing happened, measured on the device's
 // monotonic clock: an Echo's wall clock is unreliable before NTP, so an
 // absolute device timestamp would be worse than useless.
-func (c *ControlClient) SendOwwShadowCross(score float32, ageMs int64) {
-	_ = c.writeJSON(map[string]interface{}{
+func (c *ControlClient) SendOwwShadowCross(score float32, ageMs int64, model ...string) {
+	msg := map[string]interface{}{
 		"type":  "oww_shadow_cross",
 		"score": score,
 		"ageMs": ageMs,
-	})
+	}
+	if len(model) > 0 && model[0] != "" {
+		msg["model"] = model[0]
+	}
+	_ = c.writeJSON(msg)
 }
 
 // SendOwwWake asks the controller to start a voice turn, because on-device
@@ -1554,13 +1558,16 @@ func (c *ControlClient) SendOwwShadowCross(score float32, ageMs int64) {
 // level is how loud the wake word was here (wakelevel.go), nil if its frames
 // had already left the ring; the controller logs it with the capture time.
 func (c *ControlClient) SendOwwWake(score, threshold float32, capturedAt time.Time,
-	session uint32, floor float64, barge bool, level *WakeLevel) {
+	session uint32, floor float64, barge bool, level *WakeLevel, model ...string) {
 	msg := map[string]interface{}{
 		"type":         "oww_wake",
 		"score":        score,
 		"threshold":    threshold,
 		"ageMs":        time.Since(capturedAt).Milliseconds(),
 		"capturedMono": MonoMs(capturedAt),
+	}
+	if len(model) > 0 && model[0] != "" {
+		msg["model"] = model[0]
 	}
 	if session != 0 {
 		msg["session"] = session

@@ -151,7 +151,7 @@ DEFAULT_DEVICE_CONFIG = {
     # likely ending no_speech. Lower it per device if a custom wake model
     # trades recall for false positives (see oww_forge/README.md).
     "owwThreshold":     0.5,
-    # The ceiling is OWW_THRESHOLD_MAX below, enforced on every write.
+    "owwSecondaryThreshold": 0.0,
     # Barge-in (§3.2, controller-side): wake word spoken during TTS playback
     # cancels it and starts a fresh turn. Requires device AEC (aecEnabled)
     # on — with barge-in the mic streams through playback, and AEC is what
@@ -199,7 +199,7 @@ DEFAULT_DEVICE_CONFIG = {
     # slower, which the controller cannot tell in advance. See em_earlytts.
     # Controller-side only, read per turn; the device ignores the key.
     "streamReply":      False,
-    "owwModel":         "hey_jarvis_v0.1",
+    "owwModel":         "hey_jarvis_v0.1", "owwSecondaryModel": "",
     # Multi-device wake SUPPRESSION window (ms), not a wait. The first
     # device to detect answers immediately; any other device detecting
     # within this window stands down. 0 disables. Costs no latency to
@@ -2011,17 +2011,14 @@ def _clamp_wake_threshold(config: dict, where: str) -> dict:
     explicitly because it is a subclass of int in Python, so True would
     otherwise clamp to a plausible-looking 0.975.
     """
-    value = config.get("owwThreshold")
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return config
-    if value <= OWW_THRESHOLD_MAX:
-        return config
-    log.warning(
-        f"[db] {where}: owwThreshold {value} cannot fire — openwakeword's "
-        f"score never reaches 1.0 and the comparison is >=. Storing "
-        f"{OWW_THRESHOLD_MAX}."
-    )
-    return {**config, "owwThreshold": OWW_THRESHOLD_MAX}
+    out = config
+    for key in ("owwThreshold", "owwSecondaryThreshold"):
+        value = out.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= OWW_THRESHOLD_MAX:
+            continue
+        log.warning(f"[db] {where}: {key} {value} cannot fire — storing {OWW_THRESHOLD_MAX}.")
+        out = {**out, key: OWW_THRESHOLD_MAX}
+    return out
 
 
 def _clamp_wake_sample_minimum(config: dict, where: str) -> dict:

@@ -104,6 +104,26 @@ func (h *Hybrid) ResetStream() {
 	}
 }
 
+// ClassifyAll forwards multi-head classification to inner when supported.
+func (h *Hybrid) ClassifyAll(feats []float32) ([]float32, error) {
+	if mc, ok := h.Inferer.(wakeword.MultiClassifier); ok {
+		return mc.ClassifyAll(feats)
+	}
+	s, err := h.Inferer.Classify(feats)
+	if err != nil {
+		return nil, err
+	}
+	return []float32{s}, nil
+}
+
+// ModelNames forwards classifier names to inner when supported.
+func (h *Hybrid) ModelNames() []string {
+	if mc, ok := h.Inferer.(wakeword.MultiClassifier); ok {
+		return mc.ModelNames()
+	}
+	return nil
+}
+
 // Close releases the native melspectrogram and the inner Inferer, when it
 // owns resources (ORT's sessions).
 func (h *Hybrid) Close() error {

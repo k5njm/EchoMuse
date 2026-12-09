@@ -17,6 +17,7 @@ import em_dbwriter
 import em_device
 import em_esphome as esphome
 import em_listen
+import em_multiwake
 import em_oww_models
 import em_oww_warmup
 import em_state
@@ -64,13 +65,12 @@ async def barge_watcher(device: em_device.Device, playback_started: asyncio.Even
     HA pipeline is cancelled (local-only; any late HA result is discarded).
     """
     loop = asyncio.get_event_loop()
-    # Reused across reconnects via the module cache (#512): a new Device is
-    # created per connection, so caching on the Device rebuilt this every time.
-    name = device.oww_model
-    model = await em_wake_model.acquire_barge_model(device, name)
-    # name is the raw owwModel value; scoring needs the openwakeword prediction
-    # key (path → stem).
-    barge_pred_key = em_oww_models.prediction_key(name)
+    entries = em_multiwake.model_entries(
+        device.oww_model, device.oww_threshold,
+        device.oww_secondary_model, device.oww_secondary_threshold,
+    )
+    model = await em_wake_model.acquire_barge_model(device, [raw for raw, _, _ in entries])
+    barge_pred_key = entries[0][1] if entries else em_oww_models.prediction_key(device.oww_model)
     await em_wake_model.reset_model(model)
     # reset() seeds the classifier's window with embeddings of random noise,
     # so the first FEATURE_WINDOW chunks score that noise as much as the room.
@@ -96,9 +96,9 @@ async def barge_watcher(device: em_device.Device, playback_started: asyncio.Even
     # speech-over-TTS scores are inherently depressed and a sub-wake
     # threshold (~0.10) is both safe and necessary. Thinking phase uses the
     # normal wake threshold (see docstring).
-    threshold = device.barge_threshold  # refined per-frame by phase below
-    prev_score = 0.0  # previous frame's score — both phases need two
-    prev_heard = None  # when that frame was captured, to date a two-frame barge
+    threshold = device.barge_threshold
+    prev_scores: dict[str, float] = {}
+    prev_heard = None
     buf = bytearray()
     # Observability: the watcher used to log only on detection, which made a
     # failed barge-in attempt indistinguishable from "no frames arrived at
@@ -119,8 +119,7 @@ async def barge_watcher(device: em_device.Device, playback_started: asyncio.Even
             payload = await device.voice_queue.get()
             if payload is None or isinstance(payload, str):
                 buf.clear()
-                prev_score = 0.0  # sentinel = stream discontinuity; frames
-                # across it are not consecutive for either two-frame rule
+                prev_scores.clear()
                 prev_heard = None
                 levels.clear()
                 continue
@@ -135,24 +134,24 @@ async def barge_watcher(device: em_device.Device, playback_started: asyncio.Even
                 rms_max  = max(rms_max, rms)
                 levels.push(rms)
                 prediction = await loop.run_in_executor(None, model.predict, samples)
-                score = em_oww_models.scalar_score(prediction.get(barge_pred_key, 0.0))
                 frames += 1
                 trusted = warmup.feed()
                 in_playback = playback_started.is_set()
-                # em_barge owns both phases. Extracted because this shipped
-                # untested and wrong: the playback branch fired on ONE frame
-                # at a bar ten times lower than the wake threshold, while
-                # scoring the device's own speech, and cut long responses off
-                # mid-sentence (measured 2026-08-20).
-                threshold = (device.barge_threshold if in_playback
-                             else device.oww_threshold)
-                fired, fire_note = em_barge.decide(
-                    score=score,
-                    prev_score=prev_score,
-                    in_playback=in_playback,
-                    barge_threshold=device.barge_threshold,
-                    wake_threshold=device.oww_threshold,
-                )
+                fired, fire_note, best_score, threshold = False, "", 0.0, device.barge_threshold
+                for _, key, wake_thr in entries:
+                    score = em_oww_models.scalar_score(prediction.get(key, 0.0))
+                    f_i, note_i = em_barge.decide(
+                        score=score, prev_score=prev_scores.get(key, 0.0),
+                        in_playback=in_playback,
+                        barge_threshold=device.barge_threshold, wake_threshold=wake_thr,
+                    )
+                    prev_scores[key] = score
+                    if f_i and (not fired or score > best_score):
+                        fired, fire_note, best_score, barge_pred_key = True, note_i, score, key
+                        threshold = device.barge_threshold if in_playback else wake_thr
+                    elif not fired and score > best_score:
+                        best_score, threshold = score, (device.barge_threshold if in_playback else wake_thr)
+                score = best_score
                 if fired and not trusted:
                     log.info(
                         f"[{device.device_id}] Barge watcher: {fire_note} "
@@ -173,7 +172,6 @@ async def barge_watcher(device: em_device.Device, playback_started: asyncio.Even
                 # utterance was heard at the first.
                 fired_heard = (prev_heard if in_playback and prev_heard is not None
                                else heard)
-                prev_score = score
                 prev_heard = heard
                 if score > peak:
                     peak = score

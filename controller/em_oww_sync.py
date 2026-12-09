@@ -22,6 +22,7 @@ import em_config_types
 import em_db as db
 import em_esphome
 import em_events
+import em_multiwake
 import em_oww_assets
 import em_ota
 import em_shadow
@@ -67,13 +68,13 @@ def wanted_models(device_id: str) -> list[str]:
     """
     The models a device should carry, most important first.
 
-    The configured one is pinned and therefore first. Nothing else is added:
-    extra slots exist so that models a user has already installed survive a
-    switch, not so the controller can push models nobody asked for.
+    Configured models (primary and optional secondary) are pinned and
+    therefore first. Nothing else is added: extra slots exist so that models
+    a user has already installed survive a switch, not so the controller can
+    push models nobody asked for.
     """
     cfg = db.get_effective_device_config(device_id) or {}
-    model = (cfg.get("owwModel") or "").strip()
-    return [model] if model else []
+    return em_multiwake.active_models(cfg.get("owwModel"), cfg.get("owwSecondaryModel"))
 
 
 def hold_back_model(live, effective: dict):
@@ -107,7 +108,11 @@ def hold_back_model(live, effective: dict):
     on the strength of the old mode being "off".
     """
     new_model = (effective.get("owwModel") or "").strip()
-    if not new_model or new_model == live.oww_model:
+    new_sec = (effective.get("owwSecondaryModel") or "").strip()
+    cur_sec = getattr(live, "oww_secondary_model", "") or ""
+    primary_changed = bool(new_model and new_model != live.oww_model)
+    secondary_changed = bool(new_sec and new_sec != cur_sec)
+    if not (primary_changed or secondary_changed):
         return effective, None
     if not live.oww_shadow_capable:
         return effective, None
@@ -120,8 +125,11 @@ def hold_back_model(live, effective: dict):
         return effective, None
 
     held = dict(effective)
-    held["owwModel"] = live.oww_model
-    return held, new_model
+    if primary_changed:
+        held["owwModel"] = live.oww_model
+    if secondary_changed:
+        held["owwSecondaryModel"] = cur_sec
+    return held, (new_model if primary_changed else new_sec)
 
 
 async def install_then_switch(device_id: str, model: str) -> None:
@@ -172,7 +180,10 @@ async def install_then_switch(device_id: str, model: str) -> None:
     effective = await asyncio.get_event_loop().run_in_executor(
         None, db.get_effective_device_config, device_id
     )
-    if (effective.get("owwModel") or "").strip() != model:
+    active = em_multiwake.active_models(
+        effective.get("owwModel"), effective.get("owwSecondaryModel")
+    )
+    if model not in active:
         # Changed again while the push was running; that save owns the
         # outcome and has its own install task.
         log.info(f"[api] [{device_id}] wake word changed again during install "
@@ -180,8 +191,9 @@ async def install_then_switch(device_id: str, model: str) -> None:
         return
 
     await live.send_control({"type": "config", **em_config_types.well_typed(device_id, effective)})
-    live.oww_model = model
-    await em_esphome.update_oww_model(device_id, model)
+    live.oww_model = (effective.get("owwModel") or "").strip() or live.oww_model
+    live.oww_secondary_model = (effective.get("owwSecondaryModel") or "").strip()
+    await em_esphome.update_oww_model(device_id, live.oww_model, live.oww_secondary_model)
     await em_events.push_log(
         device_id, "info", "controller",
         f"Wake word model {model} installed — device switched"

@@ -561,7 +561,7 @@ def parse_wake(msg: dict, arrived: float) -> dict | None:
         except (TypeError, ValueError):
             return default
     age = _num("ageMs", 0.0)
-    return {
+    ev = {
         "captured_mono": _num("capturedMono"),
         "session":   session,
         "score":     score,
@@ -574,3 +574,6 @@ def parse_wake(msg: dict, arrived: float) -> dict | None:
         "barge":     bool(msg.get("barge")),
         "arrived":   arrived,
     }
+    if msg.get("model"):
+        ev["model"] = str(msg["model"]).strip()
+    return ev

@@ -19,6 +19,7 @@ import em_esphome as esphome
 import em_events
 import em_leds
 import em_listen
+import em_multiwake
 import em_oww_models
 import em_oww_warmup
 import em_player
@@ -196,19 +197,11 @@ async def wake_word_listener(device: em_device.Device):
 async def _stream_listen(device: em_device.Device):
     loop = asyncio.get_event_loop()
 
-    current_model_name = device.oww_model
-    current_speex_ns    = device.oww_speex_ns
-    log.info(
-        f"[{device.device_id}] OWW: loading model {current_model_name} "
-        f"(speex_ns={current_speex_ns})"
-    )
-    # Reused across reconnects via the module cache (#512): a fresh Device is
-    # created per connection, so building on the Device leaked a model per
-    # reconnect. A cache hit is reset() to match a fresh build.
-    model = await em_wake_model.acquire_wake_model(device, current_model_name, current_speex_ns)
-    # NB: for custom models owwModel is a file path but openwakeword keys
-    # the prediction dict by the filename stem — never score by the raw name.
-    model_key = em_oww_models.prediction_key(current_model_name)
+    current_models = tuple(em_multiwake.active_models(device.oww_model, device.oww_secondary_model))
+    current_speex_ns = device.oww_speex_ns
+    log.info(f"[{device.device_id}] OWW: loading model(s) {list(current_models)} (speex_ns={current_speex_ns})")
+    model = await em_wake_model.acquire_wake_model(device, current_models, current_speex_ns)
+    model_key = em_oww_models.prediction_key(current_models[0]) if current_models else ""
 
     # The Echo may have gone private, or still be waiting to report, while the
     # model loaded: never send mic_start into that (em_listen.awaiting_report).
@@ -244,36 +237,22 @@ async def _stream_listen(device: em_device.Device):
             if device.private_listening:
                 # The Echo now listens privately; wake_word_listener switches.
                 return
-            if device.oww_model != current_model_name or device.oww_speex_ns != current_speex_ns:
-                new_name  = device.oww_model
+            want_models = tuple(em_multiwake.active_models(device.oww_model, device.oww_secondary_model))
+            if want_models != current_models or device.oww_speex_ns != current_speex_ns:
                 new_speex = device.oww_speex_ns
-                log.info(
-                    f"[{device.device_id}] OWW: reloading model "
-                    f"{current_model_name} → {new_name} "
-                    f"(speex_ns {current_speex_ns} → {new_speex})"
-                )
+                log.info(f"[{device.device_id}] OWW: reloading {list(current_models)} → {list(want_models)} (speex_ns={new_speex})")
                 try:
-                    # Replaces this device's cached model (dropping the old
-                    # one), so a changed wake word does not accumulate models.
-                    new_model = await em_wake_model.acquire_wake_model(
-                        device, new_name, new_speex
-                    )
-                    model             = new_model
-                    model_key         = em_oww_models.prediction_key(new_name)
-                    current_model_name = new_name
-                    current_speex_ns  = new_speex
+                    model = await em_wake_model.acquire_wake_model(device, want_models, new_speex)
+                    current_models, current_speex_ns = want_models, new_speex
+                    model_key = em_oww_models.prediction_key(current_models[0]) if current_models else ""
                     buf.clear()
-                    # A new model is noise-seeded exactly like a reset one.
                     warmup.reset()
-                    log.info(f"[{device.device_id}] OWW: model reloaded → {new_name} (speex_ns={new_speex})")
+                    log.info(f"[{device.device_id}] OWW: model(s) reloaded → {list(want_models)} (speex_ns={new_speex})")
                 except Exception as e:
-                    log.error(
-                        f"[{device.device_id}] OWW: failed to load {new_name} "
-                        f"(speex_ns={new_speex}): {e} "
-                        f"— reverting to {current_model_name} (speex_ns={current_speex_ns})"
-                    )
-                    device.oww_model     = current_model_name
-                    device.oww_speex_ns  = current_speex_ns
+                    log.error(f"[{device.device_id}] OWW: failed to load {list(want_models)}: {e} — reverting")
+                    device.oww_model = current_models[0] if current_models else device.oww_model
+                    device.oww_secondary_model = current_models[1] if len(current_models) > 1 else ""
+                    device.oww_speex_ns = current_speex_ns
             try:
                 payload = await asyncio.wait_for(
                     device.mic_queue.get(), timeout=10.0
@@ -468,49 +447,25 @@ async def _stream_listen(device: em_device.Device):
                     device.noise_floor += 0.008 * (rms - device.noise_floor)
                 device.wake_levels.push(rms)
 
-                prediction = await loop.run_in_executor(
-                    None, model.predict, samples
-                )
-                score = em_oww_models.scalar_score(prediction.get(model_key, 0.0))
-                # Exactly once per chunk the MODEL saw, whatever the score —
-                # the `device.speaking` skip above returns before predict(),
-                # so the gate and the model stay in step.
+                prediction = await loop.run_in_executor(None, model.predict, samples)
                 trusted = warmup.feed()
-
-                # Log any score above noise floor so we can see near-misses
-                # and understand whether failed wakes are "close but below
-                # threshold" vs "not registering at all".
-                #
-                # Q4 fix (2026-07-05 review): this was DEBUG-only, invisible
-                # in a normal INFO deployment — exactly the data needed for
-                # threshold tuning was blind by default. Now: (1) the debug
-                # line stays for verbose troubleshooting, (2) an INFO line
-                # fires too, rate-limited to at most once per 2s per device
-                # so a run of near-misses doesn't flood the log, and (3) a
-                # persistent near_misses counter is exposed to the dashboard
-                # via device_update so the count is visible without tailing
-                # logs at all.
-                # Below-threshold only (2026-07-15 fix): scores at or above
-                # the wake threshold are detections, not near-misses — the
-                # old `score > 0.05` gate counted every successful wake as a
-                # near-miss too, inflating both the dashboard counter and
-                # the wake_counters rollup (near_miss_max = the wake score).
-                # During music playback the mic hears the speaker ~25dB
-                # louder than the person, so wake scores are depressed —
-                # the same physics barge-in handles during TTS. Score
-                # against the (lower) barge threshold while a media
-                # session plays, but only when barge-in is enabled: that's
-                # the user's opt-in to trusting AEC not to self-trigger.
-                eff_threshold = device.oww_threshold
-                if device.barge_in_enabled and em_player.is_playing(device.device_id):
-                    eff_threshold = min(eff_threshold, device.barge_threshold)
-                # A ringing alarm is our own speaker output too, and louder at
-                # the mic than the person trying to dismiss it. Same opt-in as
-                # above: bargeInEnabled is the user's statement that they trust
-                # AEC here. Without it the ring stays dismissable by button and
-                # by HA — old behaviour, not a wrong answer.
-                if device.barge_in_enabled and ringing:
-                    eff_threshold = min(eff_threshold, device.barge_threshold)
+                entries = em_multiwake.model_entries(
+                    device.oww_model, device.oww_threshold,
+                    device.oww_secondary_model, device.oww_secondary_threshold,
+                )
+                bar_cap = (device.barge_threshold if device.barge_in_enabled
+                           and (em_player.is_playing(device.device_id) or ringing) else None)
+                hit = em_multiwake.pick_crossing(prediction, entries, bar_cap=bar_cap)
+                if hit is not None:
+                    hit_raw, hit_key, score, eff_threshold = hit
+                else:
+                    hit_raw, hit_key = device.oww_model, model_key
+                    nm = em_multiwake.best_near_miss(prediction, entries, bar_cap=bar_cap)
+                    if nm is not None:
+                        hit_key, score, eff_threshold = nm
+                    else:
+                        score = em_oww_models.scalar_score(prediction.get(model_key, 0.0))
+                        eff_threshold = min(device.oww_threshold, bar_cap) if bar_cap is not None else device.oww_threshold
 
                 if trusted and 0.05 < score < eff_threshold:
                     device.oww_near_misses += 1
@@ -577,7 +532,7 @@ async def _stream_listen(device: em_device.Device):
                         enabled=device.wake_clip_capture,
                         minimum=device.wake_clip_min_score,
                         score=float(score), threshold=float(eff_threshold),
-                        model=current_model_name,
+                        model=hit_raw,
                         device_score=(dev_wake["score"] if dev_wake is not None else None),
                         trigger_source=(source if source != "none" else None),
                     )
@@ -600,14 +555,14 @@ async def _stream_listen(device: em_device.Device):
                     device.ctrl_shadow.active = True
 
                 if source != "none":
+                    wake_key = hit_key
                     if source == "device":
-                        score      = dev_wake["score"]
-                        # The bar the DEVICE cleared, which during playback is
-                        # the lower barge-in one. Falls back to ours when the
-                        # device did not report one, rather than recording a
-                        # threshold the wake was never judged against.
+                        score = dev_wake["score"]
                         if dev_wake["threshold"] is not None:
                             eff_threshold = dev_wake["threshold"]
+                        wake_key = em_multiwake.resolve_device_wake_model(
+                            dev_wake.get("model"), device.oww_model, device.oww_secondary_model
+                        )
                     log.info(
                         f"[{device.device_id}] Wake word detected "
                         f"(source={source}, score={score:.3f}, "
@@ -676,7 +631,7 @@ async def _stream_listen(device: em_device.Device):
                             dev_wake["at"] if source == "device" else em_shadow.now()
                         )
                         device.last_wake = {
-                            "model":       model_key,
+                            "model":       wake_key,
                             "score":       round(float(score), 4),
                             # The EFFECTIVE threshold this wake actually cleared,
                             # not the nominal one. During playback with barge-in

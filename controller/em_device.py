@@ -179,8 +179,8 @@ class Device:
         # wake_word_listener reads this each detection cycle rather than
         # caching a snapshot at startup, so config changes take effect
         # without requiring a device reconnect.
-        self.oww_threshold: float = OWW_THRESHOLD
-        self.oww_model:     str   = f"{OWW_MODEL}_v0.1"
+        self.oww_threshold: float = OWW_THRESHOLD; self.oww_secondary_threshold: float = 0.0
+        self.oww_model:     str   = f"{OWW_MODEL}_v0.1"; self.oww_secondary_model: str = ""
         # Multi-device wake arbitration window (ms, 0 = off). Only
         # consulted when 2+ devices are connected — a solo fleet never
         # pays the latency.
@@ -746,6 +746,11 @@ class Device:
         fails the person this accessibility setting exists for.
         """
         return "wake_cue" in (self.capabilities or [])
+
+    @property
+    def multi_wake_capable(self) -> bool:
+        """Whether this firmware scores multiple wake word models on-device."""
+        return "multi_wake" in (self.capabilities or [])
 
     @property
     def wake_word_off_capable(self) -> bool:

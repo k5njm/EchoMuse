@@ -50,6 +50,12 @@ func ModelStem(owwModel string) string {
 	return strings.TrimSuffix(filepath.Base(name), ".onnx")
 }
 
+// ClassifierSpec pairs a wake word model name/path with its threshold.
+type ClassifierSpec struct {
+	Model     string
+	Threshold float32
+}
+
 // Open loads ONNX Runtime and the three models for owwModel, and starts a
 // Scorer.
 //
@@ -58,27 +64,55 @@ func ModelStem(owwModel string) string {
 // once and carries on with controller-side wake word. That is the whole reason
 // the runtime is dlopen'd rather than linked.
 func Open(owwModel string, threshold float32, onCross func(score, threshold float32, at time.Time)) (*Scorer, error) {
+	var onModel func(string, float32, float32, time.Time)
+	if onCross != nil {
+		onModel = func(_ string, score, bar float32, at time.Time) {
+			onCross(score, bar, at)
+		}
+	}
+	return OpenMulti([]ClassifierSpec{{Model: owwModel, Threshold: threshold}}, onModel)
+}
+
+// OpenMulti loads ONNX Runtime and one or more wake-word classifier heads
+// sharing a single melspectrogram and speech-embedding pipeline.
+func OpenMulti(specs []ClassifierSpec, onCross func(model string, score, threshold float32, at time.Time)) (*Scorer, error) {
 	dir := Dir()
-	stem := ModelStem(owwModel)
-	if stem == "" {
+	var stems []string
+	var thresholds []float32
+	seen := map[string]bool{}
+	for _, sp := range specs {
+		stem := ModelStem(sp.Model)
+		if stem == "" || seen[stem] {
+			continue
+		}
+		seen[stem] = true
+		stems = append(stems, stem)
+		thresholds = append(thresholds, sp.Threshold)
+	}
+	if len(stems) == 0 {
 		return nil, fmt.Errorf("shadow: no wake word model configured")
 	}
 
 	models := ort.Models{
-		Melspec:    filepath.Join(dir, "melspectrogram.onnx"),
-		Embedding:  filepath.Join(dir, "embedding_model.onnx"),
-		Classifier: filepath.Join(dir, stem+".onnx"),
+		Melspec:         filepath.Join(dir, "melspectrogram.onnx"),
+		Embedding:       filepath.Join(dir, "embedding_model.onnx"),
+		Classifier:      filepath.Join(dir, stems[0]+".onnx"),
+		ClassifierNames: stems,
 	}
-	// Checked up front so the log names the missing file. ORT's own error for a
-	// bad path mentions neither which of the three it was nor what was expected
-	// there, and this is a path people will get wrong while installing by hand.
-	for what, p := range map[string]string{
-		"melspectrogram model": models.Melspec,
-		"embedding model":      models.Embedding,
-		"classifier model":     models.Classifier,
-	} {
-		if _, err := os.Stat(p); err != nil {
-			return nil, fmt.Errorf("shadow: %s not installed at %s", what, p)
+	for _, stem := range stems[1:] {
+		models.ExtraClassifiers = append(models.ExtraClassifiers, filepath.Join(dir, stem+".onnx"))
+	}
+	checks := []struct{ what, path string }{
+		{"melspectrogram model", models.Melspec},
+		{"embedding model", models.Embedding},
+		{"classifier model", models.Classifier},
+	}
+	for _, p := range models.ExtraClassifiers {
+		checks = append(checks, struct{ what, path string }{"secondary classifier model", p})
+	}
+	for _, c := range checks {
+		if _, err := os.Stat(c.path); err != nil {
+			return nil, fmt.Errorf("shadow: %s not installed at %s", c.what, c.path)
 		}
 	}
 
@@ -110,10 +144,10 @@ func Open(owwModel string, threshold float32, onCross func(score, threshold floa
 		mel = "onnxruntime (" + why + ")"
 	}
 
-	s := NewScorer(scoring, threshold, onCross)
+	s := NewMultiScorer(scoring, stems, thresholds, onCross)
 	s.closer = closer
-	s.info = fmt.Sprintf("onnxruntime %s, model %s, xnnpack=%v, streaming embedding: %s, melspectrogram: %s",
-		rt.Version(), stem, inf.XNNPACKActive(), inf.StreamStatus(), mel)
+	s.info = fmt.Sprintf("onnxruntime %s, model(s) %s, xnnpack=%v, streaming embedding: %s, melspectrogram: %s",
+		rt.Version(), strings.Join(stems, "+"), inf.XNNPACKActive(), inf.StreamStatus(), mel)
 	return s, nil
 }
 
