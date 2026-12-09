@@ -137,6 +137,7 @@ type ControlClient struct {
 	speakerFlushCallback  StateCallback
 	musicFlushCallback    StateCallback
 	duckCallback          func(on bool)
+	intercomCallback      func(active bool)
 	wifiChangeCallback    WifiChangeCallback
 	wifiCommitCallback    StateCallback
 	wifiScanCallback      StateCallback
@@ -207,6 +208,7 @@ func (c *ControlClient) OnBeamLock(cb BeamLockCallback)           { c.beamLockCa
 func (c *ControlClient) OnSpeakerFlush(cb StateCallback)          { c.speakerFlushCallback = cb }
 func (c *ControlClient) OnMusicFlush(cb StateCallback)            { c.musicFlushCallback = cb }
 func (c *ControlClient) OnDuck(cb func(on bool))                  { c.duckCallback = cb }
+func (c *ControlClient) OnIntercom(cb func(active bool))          { c.intercomCallback = cb }
 func (c *ControlClient) OnWifiChange(cb WifiChangeCallback)       { c.wifiChangeCallback = cb }
 func (c *ControlClient) OnWifiCommit(cb StateCallback)            { c.wifiCommitCallback = cb }
 func (c *ControlClient) OnWifiScan(cb StateCallback)              { c.wifiScanCallback = cb }
@@ -1031,6 +1033,16 @@ func (c *ControlClient) connect(ctx context.Context, server *discovery.ServerInf
 				c.playCueCallback(cueMsg.Cue)
 			}
 
+		case "intercom_start":
+			if c.intercomCallback != nil {
+				c.intercomCallback(true)
+			}
+
+		case "intercom_stop":
+			if c.intercomCallback != nil {
+				c.intercomCallback(false)
+			}
+
 		case "identify":
 			// "Which Echo is this?" from the dashboard: the device takes the
 			// whole ring for a fixed time of its own (identify_ring). No payload
@@ -1369,7 +1381,7 @@ func capabilities() []string {
 		"oww_shadow", "oww_trigger", "button_hold", "audio_mix",
 		"aec_hw_ref", "oww_local_only", "output_chain", "wake_cue", "volume_cue", "remote_volume_arc",
 		"response_level", "wake_mic", "pairing",
-		"wake_word_off", "sendspin", "identify_ring", "multi_wake", "ble_connect"}
+		"wake_word_off", "sendspin", "identify_ring", "multi_wake", "intercom", "ble_connect"}
 	if MicUnavailable() == "" {
 		caps = append(caps, "mic")
 	}

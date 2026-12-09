@@ -56,6 +56,7 @@ import em_routes_auth
 import em_routes_config
 import em_routes_devices
 import em_routes_events
+import em_routes_intercom
 import em_routes_link
 import em_routes_oww
 import em_routes_provision
@@ -130,8 +131,9 @@ async def create_app() -> web.Application:
     em_routes_provision.register(app)
     em_routes_link.register(app)
 
-    # Live events WebSocket
+    # Live events WebSocket & local full-duplex intercom API
     em_routes_events.register(app)
+    em_routes_intercom.register(app)
 
     return app
 
@@ -154,8 +156,12 @@ async def _ingress_only_middleware(request: web.Request, handler):
     """
     if (em_ingressauth.INGRESS_ONLY
             and request.remote != em_ingressauth.INGRESS_GATEWAY_IP):
-        log.warning("Rejected non-ingress request from %s", request.remote)
-        raise web.HTTPForbidden(text="Home Assistant Ingress is required")
+        if not (
+            request.path.startswith("/api/intercom/")
+            and request.remote in ("127.0.0.1", "::1")
+        ):
+            log.warning("Rejected non-ingress request from %s", request.remote)
+            raise web.HTTPForbidden(text="Home Assistant Ingress is required")
     return await handler(request)
 
 
