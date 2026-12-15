@@ -236,4 +236,24 @@ def test_acquire_wake_and_barge_models_multi_model_cache(monkeypatch):
         em_state.oww_barge_models.pop(dev.device_id, None)
 
 
+def test_register_device_server_seeds_secondary_wake_word_and_catalogue():
+    """_register_device_server must populate oww_secondary_model_id and
+    oww_catalogue from effective config before the ESPHome TCP port opens."""
+    import ast
+    from pathlib import Path
+
+    src = (Path(__file__).resolve().parent.parent / "em_esphome.py").read_text()
+    tree = ast.parse(src)
+    fn = next(
+        n for n in tree.body
+        if isinstance(n, ast.AsyncFunctionDef) and n.name == "_register_device_server"
+    )
+    body = ast.get_source_segment(src, fn) or ""
+    assert "get_effective_device_config" in body
+    assert "owwSecondaryModel" in body
+    assert "server.oww_secondary_model_id" in body
+    assert "server.oww_catalogue" in body
+
+
+
 

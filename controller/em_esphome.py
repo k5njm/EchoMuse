@@ -2477,12 +2477,35 @@ async def _register_device_server(device_id: str, label: str | None) -> DeviceES
         port = await loop.run_in_executor(None, db.assign_esphome_port, device_id)
         log.info(f"[{device_id}] Allocated ESPHome port {port}")
 
-    # Get OWW model from device config
-    config       = await loop.run_in_executor(None, db.get_device_config, device_id)
+    # Get OWW model(s) from effective device config (includes global defaults)
+    # so the ESPHome server advertises the full multi-wake catalogue and both
+    # active wake words BEFORE device_connected() opens the TCP listener.
+    # Otherwise HA can connect in the window before update_oww_model() runs,
+    # see active_wake_words without the secondary model, and permanently reset
+    # HA's `wake_word_2` select to `no_wake_word`.
+    config = await loop.run_in_executor(None, db.get_effective_device_config, device_id)
     # Custom models are file paths in config; HA sees the friendly stem.
     model_name = config.get("owwModel", "hey_jarvis_v0.1")
     oww_model_id = em_oww_models.prediction_key(model_name)
     oww_model_info = await loop.run_in_executor(None, em_oww_metadata.resolve, model_name)
+    sec_raw = (config.get("owwSecondaryModel") or "").strip()
+    sec_id = em_oww_models.prediction_key(sec_raw) if sec_raw else ""
+    sec_info = await loop.run_in_executor(None, em_oww_metadata.resolve, sec_raw) if sec_raw else None
+    if sec_id == oww_model_id:
+        sec_id, sec_info = "", None
+    pre_resolved = {
+        oww_model_id: oww_model_info,
+        **({sec_id: sec_info} if sec_id and sec_info else {}),
+    }
+    catalogue = await loop.run_in_executor(
+        None,
+        em_multiwake.build_catalogue_entries,
+        em_multiwake.active_models(model_name, sec_raw),
+        em_oww_assets.STOCK_MODELS,
+        em_oww_models.scan(),
+        em_oww_metadata.resolve,
+        pre_resolved,
+    )
 
     # Re-check after the awaits above — a concurrent caller may have
     # created the server while we were in the executor.
@@ -2498,6 +2521,9 @@ async def _register_device_server(device_id: str, label: str | None) -> DeviceES
         oww_model_info=oww_model_info,
         port=port,
     )
+    server.oww_secondary_model_id = sec_id
+    server.oww_secondary_model_info = sec_info
+    server.oww_catalogue = catalogue
     # Capabilities that arrived before this server existed decide which HA
     # entities are advertised, and advertising happens once.
     caps = _pending_caps.get(device_id)
