@@ -589,6 +589,12 @@ async def handle_control(ws: WebSocketServerProtocol, secure: bool = False):
         await api.notify_device_connected(device_id)
         _device_ref = device
         async def _standalone_play(pcm_bytes: bytes, _d=_device_ref) -> bool:
+            # If a voice turn acquired voice_lock while the announce WAV was
+            # being fetched, wait for it to finish before playing so the
+            # speaker does not feed straight into the active STT microphone.
+            if _d.voice_lock.locked():
+                async with _d.voice_lock:
+                    pass
             # Same acoustic-feedback guard as voice turns: announcements
             # play outside a turn, so the always-on OWW stream is live —
             # stop it for the duration and put it back after. An active
