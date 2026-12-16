@@ -80,6 +80,64 @@ def test_clear_reports_whether_it_was_ringing():
     assert reg.active_count() == 0
 
 
+def test_dismiss_finished_preserves_still_running_timers():
+    reg = t.TimerRegistry()
+    reg.apply(t.TIMER_STARTED, "short", total_seconds=60, seconds_left=60, now=100.0)
+    reg.apply(t.TIMER_STARTED, "long", total_seconds=600, seconds_left=600, now=100.0)
+    assert reg.apply(t.TIMER_FINISHED, "short", now=160.0) == t.RING_START
+    assert reg.dismiss_finished() is True
+    assert reg.ringing is False
+    # The longer timer is still tracked and counting down
+    running = reg.running_timers(now=160.0)
+    assert [r.timer_id for r in running] == ["long"]
+    assert running[0].remaining(160.0) == pytest.approx(540.0)
+
+
+def test_render_timer_ring_single_countdown_and_paused_dimming():
+    reg = t.TimerRegistry()
+    reg.apply(t.TIMER_STARTED, "bake", total_seconds=120, seconds_left=120, now=1000.0)
+
+    # Full 12 LEDs at start (Warm Gold)
+    frame_start = t.render_timer_ring(reg.running_timers(1000.0), now=1000.0, num_leds=12)
+    assert frame_start is not None
+    assert sum(1 for p in frame_start if (p["r"], p["g"], p["b"]) != (0, 0, 0)) == 12
+    assert (frame_start[0]["r"], frame_start[0]["g"], frame_start[0]["b"]) == t.TIMER_RING_PALETTE[0]
+
+    # Halfway (60s left of 120s) -> 6 LEDs lit
+    frame_half = t.render_timer_ring(reg.running_timers(1060.0), now=1060.0, num_leds=12)
+    assert sum(1 for p in frame_half if (p["r"], p["g"], p["b"]) != (0, 0, 0)) == 6
+    assert (frame_half[5]["r"], frame_half[5]["g"], frame_half[5]["b"]) == t.TIMER_RING_PALETTE[0]
+    assert (frame_half[6]["r"], frame_half[6]["g"], frame_half[6]["b"]) == (0, 0, 0)
+
+    # Final 5s -> 1 LED stays lit and pulses between full and 40% brightness
+    frame_end_a = t.render_timer_ring(reg.running_timers(1115.0), now=1115.0, num_leds=12)
+    frame_end_b = t.render_timer_ring(reg.running_timers(1115.5), now=1115.5, num_leds=12)
+    assert sum(1 for p in frame_end_a if (p["r"], p["g"], p["b"]) != (0, 0, 0)) == 1
+    assert frame_end_a[0]["r"] > frame_end_b[0]["r"] > 0
+
+    # Paused timer dims to ~30% and holds remaining time steady
+    reg.apply(t.TIMER_UPDATED, "bake", total_seconds=120, seconds_left=60, is_active=False, now=1060.0)
+    frame_paused = t.render_timer_ring(reg.running_timers(1120.0), now=1120.0, num_leds=12)
+    assert sum(1 for p in frame_paused if (p["r"], p["g"], p["b"]) != (0, 0, 0)) == 6
+    assert frame_paused[0]["r"] == int(round(t.TIMER_RING_PALETTE[0][0] * t.PAUSED_DIM_FACTOR))
+
+
+def test_render_timer_ring_multiple_timers_cycle_distinct_colors():
+    reg = t.TimerRegistry()
+    reg.apply(t.TIMER_STARTED, "t_soon", total_seconds=60, seconds_left=30, now=100.0)
+    reg.apply(t.TIMER_STARTED, "t_later", total_seconds=600, seconds_left=600, now=100.0)
+
+    # Slot 0 (t=100..104.9): soonest timer (6/12 LEDs, Warm Gold)
+    f0 = t.render_timer_ring(reg.running_timers(100.0), now=100.0, num_leds=12)
+    assert sum(1 for p in f0 if (p["r"], p["g"], p["b"]) != (0, 0, 0)) == 6
+    assert (f0[0]["r"], f0[0]["g"], f0[0]["b"]) == t.TIMER_RING_PALETTE[0]
+
+    # Slot 1 (t=105..109.9): second timer (12/12 LEDs, Violet)
+    f1 = t.render_timer_ring(reg.running_timers(105.0), now=105.0, num_leds=12)
+    assert sum(1 for p in f1 if (p["r"], p["g"], p["b"]) != (0, 0, 0)) == 12
+    assert (f1[0]["r"], f1[0]["g"], f1[0]["b"]) == t.TIMER_RING_PALETTE[1]
+
+
 # ── Stopping a ringing timer by voice ────────────────────────────────────────
 # A wake word heard while a timer rings pauses the ring; anything spoken after
 # it stops the ring, and silence lets it resume. DismissListen answers "did

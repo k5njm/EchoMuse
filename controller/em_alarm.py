@@ -9,6 +9,7 @@ Moved out of em_controller (2026-11) with no change to the bodies.
 import asyncio
 import logging
 import os
+import time
 
 import em_db as db
 import em_dbwriter
@@ -327,3 +328,79 @@ async def _ring_timer_alarm(device: em_device.Device) -> None:
         await device.mic_start()
         await em_player.resume_interrupted(device.device_id)
         await em_leds.leds_off(device)
+        sync_timer_ring(device)
+
+
+# ── Idle countdown LED progress ring ─────────────────────────────────────────
+_TIMER_RING_TICK_S = 0.5
+_TIMER_RING_REPAINT_S = 2.0
+
+
+def _device_idle_for_timer_ring(device: em_device.Device) -> bool:
+    return (
+        device.control_ws is not None
+        and not device.voice_lock.locked()
+        and not device.timer_alarm_ringing
+        and not device.speaker_busy
+        and not device.mic_muted
+        and not getattr(device, "intercom_active", False)
+    )
+
+
+def sync_timer_ring(device: em_device.Device) -> None:
+    """Ensure the idle countdown LED loop matches live running timers."""
+    timers = esphome.running_timers(device.device_id)
+    task = device.timer_ring_task
+    if timers:
+        if task is None or task.done():
+            task = asyncio.create_task(_timer_ring_loop(device))
+            device.timer_ring_task = task
+
+            def _done(t: asyncio.Task) -> None:
+                if t.cancelled():
+                    return
+                exc = t.exception()
+                if exc is not None:
+                    log.debug(f"[{device.device_id}] timer ring loop error: {exc!r}")
+
+            task.add_done_callback(_done)
+    else:
+        if task is not None and not task.done():
+            task.cancel()
+        device.timer_ring_task = None
+
+
+async def _timer_ring_loop(device: em_device.Device) -> None:
+    """Paint a 12-LED countdown progress ring whenever the Echo is idle."""
+    last_frame = None
+    last_sent_at = 0.0
+    painted = False
+    try:
+        while True:
+            timers = esphome.running_timers(device.device_id)
+            if not timers:
+                break
+            now = time.monotonic()
+            if not _device_idle_for_timer_ring(device):
+                last_frame = None
+                await asyncio.sleep(_TIMER_RING_TICK_S)
+                continue
+            frame = em_timers.render_timer_ring(timers, now, num_leds=em_leds.NUM_LEDS)
+            if frame is None:
+                break
+            if frame != last_frame or (now - last_sent_at) >= _TIMER_RING_REPAINT_S:
+                await device.set_leds(frame)
+                last_frame = frame
+                last_sent_at = now
+                painted = True
+            await asyncio.sleep(_TIMER_RING_TICK_S)
+    except asyncio.CancelledError:
+        raise
+    finally:
+        if device.timer_ring_task is asyncio.current_task():
+            device.timer_ring_task = None
+        if painted and _device_idle_for_timer_ring(device):
+            try:
+                await em_leds.leds_off(device)
+            except Exception:
+                pass

@@ -796,6 +796,7 @@ class EchoMuseSatellite(SatelliteServerProtocol):
                         name=msg.name,
                         total_seconds=int(msg.total_seconds),
                         seconds_left=int(msg.seconds_left),
+                        is_active=bool(msg.is_active),
                     )
                 )
                 self._timer_tasks.add(task)
@@ -2233,6 +2234,7 @@ class DeviceESPhomeServer:
         # callable() each; None when no device is connected.
         self._ring_alarm = None
         self._stop_alarm = None
+        self._sync_timer_ring = None
         # Injected by device_connected() — async callable() that runs one
         # voice turn nobody spoke a wake word for, for HA's announce-then-
         # listen. In em_controller for _standalone_play's reason: it drives the
@@ -2273,6 +2275,7 @@ class DeviceESPhomeServer:
         name: str = "",
         total_seconds: int = 0,
         seconds_left: int = 0,
+        is_active: bool = True,
     ) -> None:
         """
         Fold one HA timer event into the registry and start/stop the ring.
@@ -2284,7 +2287,14 @@ class DeviceESPhomeServer:
         HA discards a timer when it finishes, so stopping one by voice is
         decided on the controller (em_timers.DismissListen).
         """
-        transition = self._timers.apply(event_type, timer_id)
+        transition = self._timers.apply(
+            event_type,
+            timer_id,
+            name=name,
+            total_seconds=total_seconds,
+            seconds_left=seconds_left,
+            is_active=is_active,
+        )
         ev_name = {
             em_timers.TIMER_STARTED:   "started",
             em_timers.TIMER_UPDATED:   "updated",
@@ -2293,23 +2303,28 @@ class DeviceESPhomeServer:
         }.get(event_type, str(event_type))
         log.info(
             f"[esphome.{self.device_id[-8:]}] timer {ev_name} "
-            f"id={timer_id!r} name={name!r} left={seconds_left}s "
-            f"→ ring={transition} (active={self._timers.active_count()})"
+            f"id={timer_id!r} name={name!r} total={total_seconds}s left={seconds_left}s "
+            f"active={is_active} → ring={transition} (count={self._timers.active_count()})"
         )
         if transition == em_timers.RING_START and self._ring_alarm is not None:
             await self._ring_alarm()
         elif transition == em_timers.RING_STOP and self._stop_alarm is not None:
             await self._stop_alarm()
+        if self._sync_timer_ring is not None:
+            self._sync_timer_ring()
 
     async def dismiss_timer_alarm(self) -> bool:
         """
         Local dismissal — a dot-button tap, or a spoken one recognised from
-        the transcript. Clears the registry and stops the ring. Returns
-        whether an alarm was actually ringing.
+        the transcript. Drops finished timers (preserving any still-running
+        timers) and stops the ring. Returns whether an alarm was actually
+        ringing.
         """
-        was_ringing = self._timers.clear()
+        was_ringing = self._timers.dismiss_finished()
         if was_ringing and self._stop_alarm is not None:
             await self._stop_alarm()
+        if self._sync_timer_ring is not None:
+            self._sync_timer_ring()
         return was_ringing
 
     @property
@@ -2828,6 +2843,7 @@ async def device_connected(
     send_volume_set=None,
     ring_alarm=None,
     stop_alarm=None,
+    sync_timer_ring=None,
     start_conversation=None,
     set_wake_word=None,
     wake_word_enabled: bool = True,
@@ -2881,6 +2897,7 @@ async def device_connected(
     server._send_volume_set = send_volume_set
     server._ring_alarm = ring_alarm
     server._stop_alarm = stop_alarm
+    server._sync_timer_ring = sync_timer_ring
     server._start_conversation = start_conversation
     server._set_wake_word = set_wake_word
     server.wake_word_enabled = bool(wake_word_enabled)
@@ -2912,6 +2929,7 @@ async def device_disconnected(device_id: str) -> None:
     server._timers.clear()
     server._ring_alarm = None
     server._stop_alarm = None
+    server._sync_timer_ring = None
     server._start_conversation = None
     server._set_wake_word = None
     await server.stop()
@@ -2980,7 +2998,15 @@ def clear_timers(device_id: str) -> None:
     """
     server = _servers.get(device_id)
     if server is not None:
-        server._timers.clear()
+        server._timers.dismiss_finished()
+
+
+def running_timers(device_id: str) -> list[em_timers.TimerInfo]:
+    """Return currently running timers for `device_id`, soonest-expiring first."""
+    server = _servers.get(device_id)
+    if server is None:
+        return []
+    return server._timers.running_timers()
 
 
 async def dismiss_timer_alarm(device_id: str) -> bool:

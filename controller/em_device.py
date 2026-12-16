@@ -130,6 +130,8 @@ class Device:
         # Timer-alarm ring task (em_timers). None when no timer is ringing;
         # a live Task while a finished HA timer is alerting on this device.
         self.timer_alarm_task: "asyncio.Task | None" = None
+        # Idle countdown LED progress loop while one or more HA timers are running.
+        self.timer_ring_task: "asyncio.Task | None" = None
         # Monotonic deadline until which the ring is held SILENT, armed when
         # a wake word is heard while it rings so whatever is said next can be
         # heard (em_timers.DismissListen). A deadline, never a flag: a wake
