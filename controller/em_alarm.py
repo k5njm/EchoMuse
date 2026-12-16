@@ -342,7 +342,7 @@ def _device_idle_for_timer_ring(device: em_device.Device) -> bool:
         and not device.voice_lock.locked()
         and not device.timer_alarm_ringing
         and not device.speaker_busy
-        and not device.mic_muted
+        and not device.muted
         and not getattr(device, "intercom_active", False)
     )
 
@@ -361,7 +361,7 @@ def sync_timer_ring(device: em_device.Device) -> None:
                     return
                 exc = t.exception()
                 if exc is not None:
-                    log.debug(f"[{device.device_id}] timer ring loop error: {exc!r}")
+                    log.error(f"[{device.device_id}] timer ring loop failed: {exc!r}", exc_info=exc)
 
             task.add_done_callback(_done)
     else:

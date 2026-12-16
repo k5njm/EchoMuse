@@ -138,6 +138,19 @@ def test_render_timer_ring_multiple_timers_cycle_distinct_colors():
     assert (f1[0]["r"], f1[0]["g"], f1[0]["b"]) == t.TIMER_RING_PALETTE[1]
 
 
+def test_device_idle_for_timer_ring_uses_real_device_attributes():
+    import em_alarm
+    import em_device
+
+    dev = em_device.Device("DEV_TIMER_TEST", "127.0.0.1", ["leds"], object())
+    assert em_alarm._device_idle_for_timer_ring(dev) is True
+    dev.muted = True
+    assert em_alarm._device_idle_for_timer_ring(dev) is False
+    dev.muted = False
+    dev.speaker_busy = 1
+    assert em_alarm._device_idle_for_timer_ring(dev) is False
+
+
 # ── Stopping a ringing timer by voice ────────────────────────────────────────
 # A wake word heard while a timer rings pauses the ring; anything spoken after
 # it stops the ring, and silence lets it resume. DismissListen answers "did
