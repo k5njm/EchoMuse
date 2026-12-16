@@ -34,7 +34,10 @@ cleared and the ring stops; a safety cap bounds a ring nobody ever answers.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+import math
 import os
+import time
 
 # ── ESPHome VoiceAssistantTimerEvent values ─────────────────────────────────
 # Mirrors the api_pb2.VoiceAssistantTimerEvent enum. Reproduced as plain ints
@@ -86,6 +89,87 @@ TIMER_ANIM = {
     "ttlSec":   5,
 }
 
+# ── Countdown ring visual progress (12-LED idle indicator) ──────────────────
+# Distinct per-timer colours so single-timer mode is a steady Warm Gold
+# (which transitions naturally into the flashing amber alarm pulse when it
+# finishes) and multiple simultaneous timers cycle cleanly every 5s in
+# contrasting colours so each timer's remaining arc can be read at a glance.
+TIMER_RING_PALETTE: tuple[tuple[int, int, int], ...] = (
+    (210, 120, 0),   # Timer 1 (or sole timer): Warm Gold
+    (160, 45, 255),  # Timer 2: Violet
+    (0, 180, 160),   # Timer 3: Teal
+    (255, 80, 110),  # Timer 4+: Coral
+)
+MULTI_TIMER_CYCLE_S = 5.0
+PAUSED_DIM_FACTOR = 0.30
+FINAL_WARN_S = 10.0
+
+
+@dataclass
+class TimerInfo:
+    """Snapshot of one HA satellite timer for local countdown rendering."""
+
+    timer_id: str
+    name: str = ""
+    total_seconds: int = 0
+    seconds_left: int = 0
+    is_active: bool = True
+    state: str = "running"  # "running" | "finished"
+    updated_at: float = 0.0
+
+    def remaining(self, now: float) -> float:
+        if self.state == "finished":
+            return 0.0
+        if not self.is_active:
+            return float(max(0, self.seconds_left))
+        elapsed = max(0.0, now - self.updated_at)
+        return max(0.0, float(self.seconds_left) - elapsed)
+
+
+def render_timer_ring(
+    timers: list[TimerInfo],
+    now: float,
+    num_leds: int = 12,
+) -> list[dict] | None:
+    """Render a 12-LED countdown progress frame for active running timers.
+
+    Returns None when no running timers with a positive duration exist.
+    Starts with all `num_leds` lit and extinguishes LEDs one-by-one clockwise
+    as time elapses (`ceil(num_leds * remaining / total)` so the final LED stays
+    lit until HA emits FINISHED). Paused timers dim to PAUSED_DIM_FACTOR; the
+    final FINAL_WARN_S seconds gently pulse the last LED(s). When multiple
+    timers are running, cycles across them every MULTI_TIMER_CYCLE_S seconds in
+    distinct colours from TIMER_RING_PALETTE (ordered soonest-expiring first).
+    """
+    running = [t for t in timers if t.state == "running" and t.total_seconds > 0]
+    if not running:
+        return None
+    running.sort(key=lambda t: (t.remaining(now), t.timer_id))
+    slot = 0 if len(running) == 1 else int(now // MULTI_TIMER_CYCLE_S) % len(running)
+    cur = running[slot]
+    base_r, base_g, base_b = TIMER_RING_PALETTE[slot % len(TIMER_RING_PALETTE)]
+
+    rem = cur.remaining(now)
+    frac = max(0.0, min(1.0, rem / max(1, cur.total_seconds)))
+    lit = max(1, min(num_leds, math.ceil(frac * num_leds))) if rem > 0 else 1
+
+    if not cur.is_active:
+        scale = PAUSED_DIM_FACTOR
+    elif rem <= FINAL_WARN_S and (int(now * 2) % 2 == 1):
+        scale = 0.40
+    else:
+        scale = 1.0
+
+    r = int(round(base_r * scale))
+    g = int(round(base_g * scale))
+    b = int(round(base_b * scale))
+    return [
+        {"id": i, "r": r, "g": g, "b": b}
+        if i < lit
+        else {"id": i, "r": 0, "g": 0, "b": 0}
+        for i in range(num_leds)
+    ]
+
 
 class TimerRegistry:
     """
@@ -98,14 +182,24 @@ class TimerRegistry:
     """
 
     def __init__(self) -> None:
-        # timer_id -> "running" | "finished"
-        self._timers: dict[str, str] = {}
+        # timer_id -> TimerInfo
+        self._timers: dict[str, TimerInfo] = {}
 
     @property
     def ringing(self) -> bool:
-        return any(state == "finished" for state in self._timers.values())
+        return any(info.state == "finished" for info in self._timers.values())
 
-    def apply(self, event_type: int, timer_id: str = "") -> str:
+    def apply(
+        self,
+        event_type: int,
+        timer_id: str = "",
+        *,
+        name: str = "",
+        total_seconds: int = 0,
+        seconds_left: int = 0,
+        is_active: bool = True,
+        now: float | None = None,
+    ) -> str:
         """
         Fold one event into the registry.
 
@@ -114,33 +208,75 @@ class TimerRegistry:
         timer was dismissed/cancelled), or RING_NONE otherwise.
         """
         was = self.ringing
+        ts = time.monotonic() if now is None else float(now)
 
         if event_type == TIMER_FINISHED:
-            self._timers[timer_id] = "finished"
+            prev = self._timers.get(timer_id)
+            self._timers[timer_id] = TimerInfo(
+                timer_id=timer_id,
+                name=name or (prev.name if prev else ""),
+                total_seconds=total_seconds or (prev.total_seconds if prev else 0),
+                seconds_left=0,
+                is_active=False,
+                state="finished",
+                updated_at=ts,
+            )
         elif event_type == TIMER_CANCELLED:
             # A CANCELLED for a still-running timer must NOT affect the ring,
             # and a CANCELLED for a finished one is exactly how a spoken "stop"
             # dismisses it — pop covers both.
             self._timers.pop(timer_id, None)
         elif event_type in (TIMER_STARTED, TIMER_UPDATED):
-            self._timers[timer_id] = "running"
+            prev = self._timers.get(timer_id)
+            tot = int(total_seconds) or (prev.total_seconds if prev else 0) or int(seconds_left)
+            left = int(seconds_left) if seconds_left else (tot if event_type == TIMER_STARTED else 0)
+            self._timers[timer_id] = TimerInfo(
+                timer_id=timer_id,
+                name=name or (prev.name if prev else ""),
+                total_seconds=tot,
+                seconds_left=left,
+                is_active=bool(is_active),
+                state="running",
+                updated_at=ts,
+            )
         # Unknown event types are ignored (degrade to old behaviour).
 
-        now = self.ringing
-        if now and not was:
+        now_ringing = self.ringing
+        if now_ringing and not was:
             return RING_START
-        if was and not now:
+        if was and not now_ringing:
             return RING_STOP
         return RING_NONE
 
     def clear(self) -> bool:
         """
-        Drop all timers (local dismissal). Returns whether it was ringing —
-        so a caller can tell "I stopped an alarm" from "nothing was ringing".
+        Drop all timers (disconnect / full reset). Returns whether it was
+        ringing — so a caller can tell "I stopped an alarm" from "nothing was
+        ringing".
         """
         was = self.ringing
         self._timers.clear()
         return was
+
+    def dismiss_finished(self) -> bool:
+        """
+        Drop only finished (ringing) timers while keeping any still-running
+        timers intact so their countdown ring resumes immediately.
+        """
+        was = self.ringing
+        for tid in [k for k, v in self._timers.items() if v.state == "finished"]:
+            self._timers.pop(tid, None)
+        return was
+
+    def running_timers(self, now: float | None = None) -> list[TimerInfo]:
+        """Return running timers with positive duration, soonest-expiring first."""
+        ts = time.monotonic() if now is None else float(now)
+        running = [
+            info for info in self._timers.values()
+            if info.state == "running" and info.total_seconds > 0
+        ]
+        running.sort(key=lambda info: (info.remaining(ts), info.timer_id))
+        return running
 
     def active_count(self) -> int:
         return len(self._timers)
